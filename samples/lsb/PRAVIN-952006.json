@@ -1,0 +1,6 @@
+{
+  "technique": "lsb",
+  "tool": "zsteg",
+  "password": null,
+  "flag": "TARTARUS{lsb_pixels_hide_the_truth_26}"
+}
