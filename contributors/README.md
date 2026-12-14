@@ -1,6 +1,6 @@
 # Contributors
 
-Every contributor adds **one file** here, named after their GitHub username (Issue #0).
+Every contributor adds **one file** here, named after their GitHub username (Issue #3).
 
 **File name:** `contributors/<github_username>.md` (for example `contributors/abhishekbaryaiiita.md`)
 
@@ -16,4 +16,4 @@ Favourite security topic: e.g. Web exploitation
 
 Rules:
 - Create only your own file. Don't edit other people's files or this README.
-- The first line of your PR description must be: `Issue: #0`
+- The first line of your PR description must be: `Issue: #3`

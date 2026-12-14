@@ -1,0 +1,6 @@
+{
+  "technique": "bit-plane",
+  "tool": "custom_python_extractor",
+  "password": "null",
+  "flag": "TARTERUS{petals_hide_bits}"
+}

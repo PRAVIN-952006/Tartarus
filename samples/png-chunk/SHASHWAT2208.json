@@ -1,0 +1,6 @@
+{
+  "technique": "png-chunk",
+  "tool": "python3",
+  "flag": "TARTARUS{hidden_png_chunk_2026}",
+  "password": null
+}

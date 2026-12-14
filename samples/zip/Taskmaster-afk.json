@@ -1,0 +1,6 @@
+{
+    "technique": "zip",
+    "tool": "unzip",
+    "flag": "TARTARUS{eof_zip_polyglot_2026}",
+    "password": null
+}

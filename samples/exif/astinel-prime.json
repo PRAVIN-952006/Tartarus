@@ -1,0 +1,6 @@
+{
+  "technique": "exif",
+  "tool": "exiftool",
+  "password": "null",
+  "flag": "TARTARUS{hidden_in_plain_sight}"
+}

@@ -1,0 +1,6 @@
+{
+  "technique": "Steganography",
+  "tool": "steghide",
+  "password": "doushta",
+  "flag": "TARTARUS{If_you_r_reading_this_it_means_you_found_it}"
+}
