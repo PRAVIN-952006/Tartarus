@@ -1,0 +1,6 @@
+{
+  "technique": "steghide",
+  "tool": "steghide",
+  "password": "effervescence_key",
+  "flag": "TARTARUS{effervescence_stego_check}"
+}

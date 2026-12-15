@@ -1,0 +1,6 @@
+{
+  "technique": "lsb",
+  "tool": "stegano-lsb",
+  "password": null,
+  "flag": "TARTARUS{uwqroinvpaoruhfjoiwnfpgians}"
+}

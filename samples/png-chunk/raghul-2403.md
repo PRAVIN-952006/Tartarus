@@ -1,0 +1,1 @@
+I started with the image of my cat Luna i used python to create a chunk,which have a hidden words in it those words are "TARTARUS{Throughout_heaven_and_earth_I_alone_am_the_honored_one}"
