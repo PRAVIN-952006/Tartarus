@@ -46,6 +46,34 @@ uv run --locked python -c "import fastapi, numpy, PIL, pymongo, redis, rq; print
 
 `uv sync` creates `backend/.venv` and downloads Python 3.12 if needed. `uv run` uses that environment automatically. Keep the dependency manifests and lockfiles in Git so every contributor can recreate the setup on their machine. Don't commit `.venv/`, `node_modules/` or `.env` files.
 
+## Run with Docker
+
+Make sure [Docker](https://docs.docker.com/get-docker/) with Compose v2 (`docker compose`) is installed and running, then start the full stack (`web`, `api`, `worker`, `redis`, and `mongo`) from the repository root:
+
+```sh
+docker compose up --build
+```
+
+You can also use the `Makefile` shortcuts from the repository root:
+
+| Command | What it does |
+| --- | --- |
+| `make up` | Builds images and starts all five services (`web`, `api`, `worker`, `redis`, `mongo`). |
+| `make down` | Stops and removes the containers while keeping the named volumes intact. |
+| `make logs` | Streams combined logs from all running services. |
+| `make reset` | Stops containers and **deletes the development volumes (`mongo_data` and `uploads_data`) and all of their data**. |
+
+### Verify the stack
+
+Once all services are up, check container health and confirm the frontend dev server proxies `/api/health` to the FastAPI backend:
+
+```sh
+docker compose ps
+curl -i http://localhost:5173/api/health
+```
+
+`docker compose ps` should show `redis`, `mongo`, and `api` as `healthy` with `web` and `worker` running, and the `curl` request should return `HTTP/1.1 200 OK` with a JSON payload containing `"status":"ok"`. You can open the frontend at `http://localhost:5173` and the API docs at `http://localhost:8000/docs`.
+
 ## Where to work
 
 | Path | What belongs here |

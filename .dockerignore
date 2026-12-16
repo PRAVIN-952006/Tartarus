@@ -1,0 +1,22 @@
+.git
+.github
+.DS_Store
+Thumbs.db
+
+# Local environments and caches
+.env
+.env.*
+!.env.example
+backend/.venv
+backend/__pycache__
+backend/.pytest_cache
+backend/.ruff_cache
+frontend/node_modules
+frontend/dist
+
+# Non-runtime directories
+contributors
+design
+docs
+samples
+uploads
