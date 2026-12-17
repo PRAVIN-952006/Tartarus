@@ -1,0 +1,6 @@
+{
+	"technique": "bit-plane",
+	"tool": "Python extractor or Image Decomposer",
+	"password": "none",
+	"flag": "TARTARUS{c145h_0n}"
+}
