@@ -4,9 +4,9 @@
 Thumbs.db
 
 # Local environments and caches
-.env
-.env.*
-!.env.example
+**/.env
+**/.env.*
+!**/.env.example
 backend/.venv
 backend/__pycache__
 backend/.pytest_cache
