@@ -1,0 +1,1591 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TARTARUS — CTF Image Steganalysis Workbench</title>
+  <style>
+    /* =========================================================================
+       TARTARUS DESIGN TOKENS — Exact 1:1 copy of frontend/src/styles/tokens.css
+       ========================================================================= */
+    :root, .light {
+      color-scheme: light;
+      --paper: #faf5ea;
+      --paper-raised: #fffdf7;
+      --ink: #1c1714;
+      --ink-muted: #5c5249;
+      --line: #dccfb9;
+      --crimson: #b3152f;
+      --maroon: #6b1226;
+      --blossom: #f5c6d1;
+      --gold: #855a0c;
+      --green: #2f6842;
+
+      --grid-dot: rgba(28, 23, 20, 0.06);
+      --wave-line: rgba(28, 23, 20, 0.09);
+      --shadow-card: 3px 3px 0 #1c1714;
+      --shadow-sm: 2px 2px 0 #1c1714;
+      --shadow-modal: 6px 6px 0 #1c1714;
+
+      --font-display: "Shippori Mincho", "Hiragino Mincho ProN", Georgia, "Times New Roman", serif;
+      --font-sans: "Inter Variable", "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+      --r-sharp: 4px;
+      --r-card: 8px;
+      --r-pill: 999px;
+    }
+
+    .dark {
+      color-scheme: dark;
+      --paper: #16110f;
+      --paper-raised: #221a17;
+      --ink: #f5ecdd;
+      --ink-muted: #b8a999;
+      --line: #43352f;
+      --crimson: #f27083;
+      --maroon: #d9909b;
+      --blossom: #74394c;
+      --gold: #dfb252;
+      --green: #86c294;
+
+      --grid-dot: rgba(245, 236, 221, 0.05);
+      --wave-line: rgba(245, 236, 221, 0.08);
+      --shadow-card: 3px 3px 0 #43352f;
+      --shadow-sm: 2px 2px 0 #43352f;
+      --shadow-modal: 6px 6px 0 #43352f;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; min-height: 100vh; }
+    body {
+      display: flex;
+      flex-direction: column;
+      min-height: 100vh;
+      background-color: var(--paper);
+      background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px);
+      background-size: 20px 20px;
+      color: var(--ink);
+      font-family: var(--font-sans);
+      line-height: 1.55;
+      overflow-x: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button, input, select { font-family: inherit; color: var(--ink); }
+    code, pre { font-family: var(--font-mono); }
+    :focus-visible { outline: 2px solid var(--crimson); outline-offset: 2px; }
+
+    /* =========================================================================
+       NAVBAR — Mirrors frontend/src/components/Navbar.jsx + LOGO placeholder
+       ========================================================================= */
+    .navbar {
+      position: sticky; top: 0; z-index: 30;
+      background: var(--paper-raised);
+      border-bottom: 1.5px solid var(--ink);
+    }
+    .nav-inner {
+      max-width: 1180px; margin: 0 auto; padding: 12px 20px;
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .brand {
+      display: inline-flex; align-items: center; gap: 10px;
+      background: none; border: none; padding: 0; cursor: pointer;
+      color: var(--ink); text-decoration: none;
+    }
+    .logo-slot {
+      width: 32px; height: 32px; flex-shrink: 0;
+      border: 1.5px dashed var(--ink); border-radius: var(--r-sharp);
+      background: var(--paper); color: var(--ink);
+      display: grid; place-items: center;
+      font-family: var(--font-mono); font-size: 8px; font-weight: 700; letter-spacing: 0.06em;
+    }
+    .brand-word {
+      font-family: var(--font-display); font-size: 1.2rem; font-weight: 700; letter-spacing: 0.04em;
+    }
+    .nav-links {
+      display: flex; align-items: center; gap: 6px; margin-left: auto;
+    }
+    .nav-link {
+      padding: 6px 12px; border-radius: 6px; border: 1.5px solid transparent;
+      background: transparent; color: var(--ink-muted);
+      font-size: 0.875rem; font-weight: 600; cursor: pointer;
+      transition: background 140ms ease, color 140ms ease;
+    }
+    .nav-link:hover { background: var(--blossom); color: var(--ink); }
+    .nav-link.active { background: var(--crimson); color: var(--paper); }
+
+    .nav-actions { display: flex; align-items: center; gap: 8px; }
+    .theme-btn {
+      padding: 6px 12px; border-radius: 6px; border: 1.5px solid var(--ink);
+      background: var(--paper); color: var(--ink);
+      font-family: var(--font-mono); font-size: 0.78rem; font-weight: 700;
+      cursor: pointer; transition: background 140ms ease;
+    }
+    .theme-btn:hover { background: var(--blossom); }
+
+    /* =========================================================================
+       BUTTONS — Mirrors frontend/src/styles/buttons.css
+       ========================================================================= */
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      padding: 9px 16px; border-radius: 6px; border: 1.5px solid transparent;
+      font-size: 0.875rem; font-weight: 600; cursor: pointer;
+      transition: background 140ms ease, transform 120ms ease, box-shadow 120ms ease;
+    }
+    .btn-primary {
+      background: var(--crimson); color: var(--paper); border-color: var(--ink);
+      box-shadow: var(--shadow-sm);
+    }
+    .btn-primary:hover { background: var(--maroon); transform: translate(1px, 1px); box-shadow: 1px 1px 0 var(--ink); }
+    .btn-secondary {
+      background: var(--ink); color: var(--paper); border-color: var(--ink);
+    }
+    .btn-secondary:hover { background: var(--ink-muted); }
+    .btn-outline {
+      background: var(--paper-raised); border-color: var(--ink); color: var(--ink);
+      box-shadow: var(--shadow-sm);
+    }
+    .btn-outline:hover { background: var(--blossom); transform: translate(1px, 1px); box-shadow: 1px 1px 0 var(--ink); }
+    .btn-ghost {
+      background: transparent; border-color: var(--line); color: var(--ink);
+    }
+    .btn-ghost:hover { background: var(--blossom); border-color: var(--ink); }
+    .btn:disabled {
+      cursor: not-allowed; border-color: transparent;
+      background: var(--line); color: var(--ink-muted); box-shadow: none; transform: none;
+    }
+    .btn-sm { padding: 6px 11px; font-size: 0.8rem; }
+
+    /* =========================================================================
+       MAIN SHELL & TYPOGRAPHY
+       ========================================================================= */
+    main {
+      flex: 1; width: 100%; max-width: 1180px; margin: 0 auto;
+      padding: 28px 20px 44px;
+    }
+    .screen { display: none; animation: screenIn 200ms cubic-bezier(0.22, 1, 0.36, 1); }
+    .screen.active { display: block; }
+    @keyframes screenIn { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: none; } }
+
+    .display-xl {
+      font-family: var(--font-display); font-weight: 700;
+      font-size: clamp(2rem, 4.2vw, 3.1rem); line-height: 1.08; margin: 12px 0 14px;
+    }
+    .display-md {
+      font-family: var(--font-display); font-weight: 700;
+      font-size: clamp(1.45rem, 2.5vw, 1.85rem); line-height: 1.2; margin: 0 0 6px;
+    }
+    .muted { color: var(--ink-muted); }
+    .mono { font-family: var(--font-mono); }
+
+    /* Visual-only Seigaiha wave divider (no text) */
+    .wave-divider {
+      height: 18px; width: 100%; margin: 26px 0;
+      background-image: radial-gradient(circle at 12px 18px, transparent 10px, var(--wave-line) 10px, var(--wave-line) 11.5px, transparent 11.5px);
+      background-size: 24px 18px; background-repeat: repeat-x;
+    }
+
+    /* Cards, Pills, Hanko Stamps */
+    .card {
+      background: var(--paper-raised); border: 1.5px solid var(--ink);
+      border-radius: var(--r-card); padding: 20px; box-shadow: var(--shadow-card);
+    }
+    .card-flat {
+      background: var(--paper-raised); border: 1.5px solid var(--line);
+      border-radius: var(--r-card); padding: 16px;
+    }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 11px; border-radius: var(--r-pill);
+      border: 1.5px solid var(--line); background: var(--paper-raised); color: var(--ink);
+      font-family: var(--font-mono); font-size: 0.75rem; font-weight: 700;
+    }
+    .pill-ready { border-color: var(--green); color: var(--green); }
+    .pill-ttl { border-color: var(--gold); color: var(--gold); }
+    .hash-pill {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 5px 12px; border-radius: var(--r-pill);
+      border: 1.5px solid var(--ink); background: var(--paper); color: var(--ink);
+      font-family: var(--font-mono); font-size: 0.76rem; cursor: pointer;
+    }
+    .hash-pill:hover { background: var(--blossom); }
+    .hash-pill strong { color: var(--crimson); }
+
+    .stamp {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 3px 9px; border-radius: var(--r-sharp);
+      border: 1.5px solid currentColor;
+      font-family: var(--font-mono); font-size: 0.69rem; font-weight: 700;
+      letter-spacing: 0.06em; text-transform: uppercase;
+      transform: rotate(-1.4deg); white-space: nowrap;
+    }
+    .s-found { color: var(--crimson); background: var(--blossom); }
+    .s-clean { color: var(--green); }
+    .s-run { color: var(--gold); }
+    .s-err { color: var(--maroon); }
+    .s-timeout { color: var(--ink-muted); border-style: dashed; }
+
+    /* =========================================================================
+       1. LANDING — FORENSIC INTAKE DESK
+       ========================================================================= */
+    .intake-grid {
+      display: grid; grid-template-columns: 1.05fr 0.95fr; gap: 28px; align-items: stretch;
+    }
+    .case-ledger {
+      display: flex; flex-direction: column; justify-content: space-between; gap: 18px;
+    }
+    .sample-strip {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;
+    }
+    .sample-card {
+      text-align: left; padding: 11px 12px; border-radius: var(--r-card);
+      border: 1.5px solid var(--line); background: var(--paper-raised); color: var(--ink);
+      cursor: pointer; transition: border-color 140ms ease, transform 120ms ease;
+    }
+    .sample-card:hover { border-color: var(--crimson); transform: translateY(-2px); }
+    .sample-card strong { display: block; font-family: var(--font-mono); font-size: 0.78rem; margin-bottom: 3px; }
+    .sample-card span { font-size: 0.76rem; color: var(--ink-muted); }
+
+    .dropzone {
+      position: relative;
+      border: 2px dashed var(--ink); border-radius: var(--r-card);
+      background: var(--paper); padding: 26px 18px; text-align: center;
+      cursor: pointer; transition: background 140ms ease, border-color 140ms ease;
+    }
+    .dropzone:hover, .dropzone.drag { background: var(--blossom); border-color: var(--crimson); }
+    .field-label {
+      display: block; margin-bottom: 6px;
+      font-family: var(--font-mono); font-size: 0.72rem; font-weight: 700;
+      letter-spacing: 0.05em; color: var(--ink-muted); text-transform: uppercase;
+    }
+    .input {
+      width: 100%; padding: 9px 12px; border-radius: 6px;
+      border: 1.5px solid var(--ink); background: var(--paper); color: var(--ink);
+      font-family: var(--font-mono); font-size: 0.875rem;
+    }
+
+    .spec-strip {
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px;
+    }
+    .spec-box {
+      background: var(--paper-raised); border: 1.5px solid var(--line);
+      border-radius: var(--r-card); padding: 14px;
+    }
+    .spec-num {
+      font-family: var(--font-mono); font-size: 0.72rem; font-weight: 700;
+      color: var(--crimson); letter-spacing: 0.08em;
+    }
+
+    /* =========================================================================
+       2. ANALYSIS IN PROGRESS — LIVE PIPELINE TIMELINE
+       ========================================================================= */
+    .stage-bar {
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 18px;
+    }
+    .stage-step {
+      padding: 10px 12px; border-radius: var(--r-card);
+      border: 1.5px solid var(--line); background: var(--paper-raised);
+      font-family: var(--font-mono); font-size: 0.75rem;
+    }
+    .stage-step.done { border-color: var(--green); }
+    .stage-step.active { border-color: var(--crimson); background: var(--blossom); }
+
+    .pipeline-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(265px, 1fr)); gap: 12px;
+    }
+    .tool-card {
+      background: var(--paper-raised); border: 1.5px solid var(--ink);
+      border-left-width: 5px; border-radius: var(--r-card); padding: 14px;
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .t-found { border-left-color: var(--crimson); }
+    .t-clean { border-left-color: var(--green); }
+    .t-run { border-left-color: var(--gold); }
+    .t-err { border-left-color: var(--maroon); }
+    .t-timeout { border-left-color: var(--ink-muted); border-left-style: dashed; }
+    .tool-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .tool-out {
+      margin: 0; padding: 10px; border-radius: var(--r-sharp);
+      border: 1px solid var(--line); background: var(--paper); color: var(--ink);
+      font-size: 0.76rem; overflow-x: auto; white-space: pre-wrap; word-break: break-word;
+    }
+
+    /* =========================================================================
+       3. RESULTS WORKBENCH — DOSSIER HEADER + FLAG HUNTER + 4 TABS
+       ========================================================================= */
+    .dossier-header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px;
+      padding: 16px 18px; margin-bottom: 16px;
+      background: var(--paper-raised); border: 1.5px solid var(--ink);
+      border-radius: var(--r-card); box-shadow: var(--shadow-card);
+    }
+    .dossier-left { display: flex; align-items: center; gap: 14px; min-width: 0; }
+    .evidence-thumb {
+      width: 64px; height: 64px; flex-shrink: 0;
+      border: 1.5px solid var(--ink); border-radius: var(--r-sharp);
+      background: var(--paper); image-rendering: pixelated;
+    }
+    .flag-banner {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 12px 16px; margin-bottom: 18px;
+      background: var(--blossom); border: 1.5px solid var(--crimson);
+      border-radius: var(--r-card); color: var(--ink);
+    }
+    .flag-code {
+      font-family: var(--font-mono); font-size: 0.92rem; font-weight: 700;
+      padding: 3px 8px; border-radius: var(--r-sharp);
+      background: var(--paper-raised); border: 1px solid var(--ink); color: var(--crimson);
+      word-break: break-all;
+    }
+
+    .tabs {
+      display: inline-flex; flex-wrap: wrap; gap: 4px; padding: 4px;
+      border: 1.5px solid var(--ink); border-radius: var(--r-card);
+      background: var(--paper-raised); margin-bottom: 16px;
+    }
+    .tab {
+      padding: 8px 14px; border: none; border-radius: 6px;
+      background: transparent; color: var(--ink-muted);
+      font-family: var(--font-mono); font-size: 0.8rem; font-weight: 700; cursor: pointer;
+    }
+    .tab.active { background: var(--ink); color: var(--paper); }
+    .tabpanel { display: none; }
+    .tabpanel.active { display: block; }
+
+    /* Bit Planes — 32 real canvases */
+    .filter-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 14px; }
+    .plane-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(126px, 1fr)); gap: 10px;
+    }
+    .plane-grid.lsb-compare {
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    }
+    .plane-tile {
+      border: 1.5px solid var(--ink); border-radius: var(--r-sharp);
+      background: var(--paper-raised); padding: 6px; cursor: pointer; text-align: left;
+      transition: transform 120ms ease, border-color 120ms ease;
+    }
+    .plane-tile:hover { transform: translateY(-2px); border-color: var(--crimson); }
+    .plane-tile canvas {
+      display: block; width: 100%; height: auto;
+      image-rendering: pixelated; border: 1px solid var(--line); background: #000;
+    }
+    .plane-cap {
+      margin-top: 5px; display: flex; justify-content: space-between; align-items: center;
+      font-family: var(--font-mono); font-size: 0.7rem; color: var(--ink);
+    }
+
+    /* Hex & ASCII Inspector */
+    .hex-box {
+      border: 1.5px solid var(--ink); border-radius: var(--r-sharp);
+      background: var(--paper-raised); padding: 14px; overflow: auto; max-height: 440px;
+      font-family: var(--font-mono); font-size: 0.78rem; line-height: 1.8;
+    }
+    .hex-note {
+      margin: 0 0 10px; padding: 8px 12px; border-radius: var(--r-sharp);
+      border: 1px dashed var(--line); background: var(--paper);
+      font-family: var(--font-mono); font-size: 0.74rem; color: var(--ink-muted);
+    }
+    .hex-row { display: flex; gap: 16px; white-space: pre; }
+    .hex-off { color: var(--ink-muted); min-width: 72px; user-select: none; }
+    .hex-bytes { min-width: 390px; }
+    .hb { cursor: pointer; padding: 1px 2px; border-radius: 2px; }
+    .hb:hover { background: var(--line); }
+    .hb.flag { background: var(--blossom); color: var(--ink); font-weight: 700; }
+    .hb.hit { background: var(--crimson); color: var(--paper); font-weight: 700; }
+    .hex-ascii { color: var(--ink); border-left: 1px solid var(--line); padding-left: 12px; }
+
+    /* Tables */
+    .table-wrap {
+      overflow-x: auto; border: 1.5px solid var(--ink);
+      border-radius: var(--r-card); background: var(--paper-raised);
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 0.875rem; min-width: 580px; }
+    th, td { padding: 11px 14px; text-align: left; border-bottom: 1px solid var(--line); }
+    th {
+      font-family: var(--font-mono); font-size: 0.72rem; text-transform: uppercase;
+      color: var(--ink-muted); background: var(--paper);
+    }
+    tr:last-child td { border-bottom: none; }
+
+    /* Wiki Layout */
+    .wiki-article-grid { display: grid; grid-template-columns: 220px 1fr; gap: 22px; align-items: start; }
+    .toc-box { position: sticky; top: 76px; }
+
+    /* Footer — Matches frontend/src/components/Footer.jsx */
+    footer {
+      margin-top: auto; border-top: 1.5px solid var(--line); background: var(--paper-raised);
+    }
+    .footer-inner {
+      max-width: 1180px; margin: 0 auto; padding: 16px 20px;
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+      font-size: 0.78rem; color: var(--ink-muted);
+    }
+
+    /* Prototype Drawer (keeps main Navbar 100% faithful to NAV_LINKS) */
+    .proto-drawer {
+      position: fixed; bottom: 16px; right: 16px; z-index: 40;
+      display: flex; flex-direction: column; align-items: flex-end; gap: 8px;
+    }
+    .proto-menu {
+      display: none; width: 250px; padding: 12px;
+      background: var(--paper-raised); border: 1.5px solid var(--ink);
+      border-radius: var(--r-card); box-shadow: var(--shadow-card);
+    }
+    .proto-menu.open { display: grid; gap: 6px; }
+    .proto-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+
+    /* Modal & Toast */
+    .modal-backdrop {
+      position: fixed; inset: 0; z-index: 60; background: rgba(22, 17, 15, 0.76);
+      display: none; align-items: center; justify-content: center; padding: 18px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: 100%; max-width: 540px; background: var(--paper-raised);
+      border: 2px solid var(--ink); border-radius: var(--r-card); padding: 20px;
+      box-shadow: var(--shadow-modal);
+    }
+    .modal canvas {
+      width: 100%; height: auto; image-rendering: pixelated;
+      border: 1.5px solid var(--ink); border-radius: var(--r-sharp); background: #000;
+    }
+    .toast-bar {
+      position: fixed; bottom: 20px; left: 20px; z-index: 70;
+      padding: 10px 16px; border-radius: var(--r-card);
+      border: 1.5px solid var(--ink); background: var(--paper-raised); color: var(--ink);
+      box-shadow: var(--shadow-sm); font-size: 0.85rem; font-weight: 600; display: none;
+    }
+    .toast-bar.show { display: block; }
+
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .spin { animation: spin 1.6s linear infinite; }
+    @media (prefers-reduced-motion: reduce) { .spin, .screen { animation: none; } }
+
+    /* =========================================================================
+       MOBILE ADAPTATIONS (390px)
+       ========================================================================= */
+    @media (max-width: 820px) {
+      .intake-grid, .wiki-article-grid { grid-template-columns: 1fr; }
+      .spec-strip, .stage-bar { grid-template-columns: 1fr 1fr; }
+      .sample-strip { grid-template-columns: 1fr; }
+      .toc-box { position: static; }
+    }
+    @media (max-width: 600px) {
+      .nav-inner { padding: 10px 14px; gap: 8px; }
+      .nav-links {
+        order: 3; width: 100%; margin-left: 0;
+        justify-content: space-between; padding-top: 6px;
+        border-top: 1px solid var(--line);
+      }
+      .nav-link { padding: 5px 8px; font-size: 0.78rem; }
+      main { padding: 16px 14px 32px; }
+      .display-xl { font-size: 1.72rem; }
+      .display-md { font-size: 1.25rem; }
+      .spec-strip, .stage-bar { grid-template-columns: 1fr; }
+      .dossier-header { padding: 12px; }
+      .flag-banner { padding: 10px 12px; }
+      .flag-code { font-size: 0.76rem; }
+      .tabs { width: 100%; }
+      .tab { padding: 6px 8px; font-size: 0.72rem; }
+      .plane-grid { grid-template-columns: repeat(2, 1fr); }
+      .table-wrap { max-width: 100%; overflow-x: visible; }
+      .table-wrap table { min-width: 0; width: 100%; }
+      .table-wrap thead { display: none; }
+      .table-wrap tbody tr {
+        display: block; padding: 10px 12px; border-bottom: 1.5px solid var(--line);
+      }
+      .table-wrap tbody tr:last-child { border-bottom: none; }
+      .table-wrap td {
+        display: flex; justify-content: space-between; align-items: flex-start;
+        gap: 10px; border: none; padding: 4px 0; text-align: right;
+      }
+      .table-wrap td::before {
+        content: attr(data-label);
+        font-family: var(--font-mono); font-size: 0.68rem; font-weight: 700;
+        text-transform: uppercase; color: var(--ink-muted);
+        text-align: left; flex-shrink: 0; padding-top: 2px;
+      }
+      .table-wrap td code { word-break: break-word; overflow-wrap: anywhere; text-align: right; }
+      .input { max-width: 100%; }
+      #historySearch, #cheatFile, #cheatFilter, #hexSearch { width: 100% !important; max-width: 100% !important; }
+    }
+    /* Exact 390px frame for headless macOS Chrome exports (?vw=390) */
+    html.mobile-frame, html.mobile-frame body {
+      width: 390px !important;
+      max-width: 390px !important;
+      overflow-x: hidden !important;
+    }
+    html.mobile-frame .navbar, html.mobile-frame main, html.mobile-frame footer {
+      width: 390px !important;
+      max-width: 390px !important;
+      margin-left: 0 !important;
+      margin-right: 0 !important;
+    }
+    html.mobile-frame .intake-grid, html.mobile-frame .wiki-article-grid { grid-template-columns: 1fr; }
+    html.mobile-frame .sample-strip, html.mobile-frame .spec-strip, html.mobile-frame .stage-bar { grid-template-columns: 1fr; }
+    html.mobile-frame .toc-box { position: static; }
+    html.mobile-frame .nav-inner { padding: 10px 14px; gap: 8px; }
+    html.mobile-frame .nav-links {
+      order: 3; width: 100%; margin-left: 0;
+      justify-content: space-between; padding-top: 6px;
+      border-top: 1px solid var(--line);
+    }
+    html.mobile-frame .nav-link { padding: 5px 8px; font-size: 0.78rem; }
+    html.mobile-frame main { padding: 16px 14px 32px; }
+    html.mobile-frame .display-xl { font-size: 1.72rem; }
+    html.mobile-frame .display-md { font-size: 1.22rem; }
+    html.mobile-frame .dossier-header { padding: 12px; }
+    html.mobile-frame .flag-banner { padding: 10px 12px; }
+    html.mobile-frame .flag-code { font-size: 0.76rem; }
+    html.mobile-frame .tabs { width: 100%; }
+    html.mobile-frame .tab { padding: 6px 8px; font-size: 0.72rem; }
+    html.mobile-frame .plane-grid { grid-template-columns: repeat(2, 1fr); }
+    html.mobile-frame .table-wrap { max-width: 100%; overflow-x: visible; }
+    html.mobile-frame .table-wrap table { min-width: 0; width: 100%; }
+    html.mobile-frame .table-wrap thead { display: none; }
+    html.mobile-frame .table-wrap tbody tr {
+      display: block; padding: 10px 12px; border-bottom: 1.5px solid var(--line);
+    }
+    html.mobile-frame .table-wrap tbody tr:last-child { border-bottom: none; }
+    html.mobile-frame .table-wrap td {
+      display: flex; justify-content: space-between; align-items: flex-start;
+      gap: 10px; border: none; padding: 4px 0; text-align: right;
+    }
+    html.mobile-frame .table-wrap td::before {
+      content: attr(data-label);
+      font-family: var(--font-mono); font-size: 0.68rem; font-weight: 700;
+      text-transform: uppercase; color: var(--ink-muted);
+      text-align: left; flex-shrink: 0; padding-top: 2px;
+    }
+    html.mobile-frame .table-wrap td code { word-break: break-word; overflow-wrap: anywhere; text-align: right; }
+    html.mobile-frame .input { max-width: 100%; }
+    html.mobile-frame #historySearch, html.mobile-frame #cheatFile, html.mobile-frame #cheatFilter, html.mobile-frame #hexSearch {
+      width: 100% !important; max-width: 100% !important;
+    }
+    .no-anim, .no-anim *, .no-anim *::before, .no-anim *::after {
+      animation: none !important;
+      transition: none !important;
+    }
+  </style>
+  <script>
+    (function () {
+      const p = new URLSearchParams(location.search);
+      if (p.get("dark") === "1") document.documentElement.classList.add("dark");
+      if (p.get("controls") === "0") document.documentElement.classList.add("no-anim");
+      if (p.get("vw") === "390") document.documentElement.classList.add("mobile-frame");
+    })();
+  </script>
+</head>
+<body>
+  <!-- NAVBAR (faithful to frontend/src/components/Navbar.jsx + LOGO placeholder) -->
+  <header class="navbar">
+    <div class="nav-inner">
+      <button class="brand" type="button" onclick="go('landing')">
+        <span class="logo-slot" aria-label="Logo placeholder">LOGO</span>
+        <span class="brand-word">TARTARUS</span>
+      </button>
+
+      <nav class="nav-links" aria-label="Primary">
+        <button class="nav-link active" data-route="landing" type="button" onclick="go('landing')">Upload</button>
+        <button class="nav-link" data-route="history" type="button" onclick="go('history')">History</button>
+        <button class="nav-link" data-route="wiki" type="button" onclick="go('wiki')">Wiki</button>
+        <button class="nav-link" data-route="cheatsheet" type="button" onclick="go('cheatsheet')">Cheatsheet</button>
+      </nav>
+
+      <div class="nav-actions">
+        <button class="theme-btn" id="themeBtn" type="button" onclick="toggleTheme()" aria-label="Toggle dark mode">Dark</button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- ===================================================================
+         1. LANDING / UPLOAD (Forensic Intake Desk)
+         =================================================================== -->
+    <section class="screen active" id="screen-landing">
+      <div class="intake-grid">
+        <div class="case-ledger">
+          <div>
+            <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+              <span class="pill pill-ready">● 8 analyzers ready</span>
+              <span class="pill pill-ttl">◷ Auto-deletes in 24h</span>
+            </div>
+            <h1 class="display-xl">Dissect every byte inside <span style="color:var(--crimson);">CTF images</span>.</h1>
+            <p class="muted" style="max-width:52ch; font-size:0.98rem; margin:0 0 18px;">
+              Drop any real image — or launch one of Tartarus's built-in challenges — to inspect metadata, strings, embedded archives, all 32 bit planes, and raw hex bytes in one place.
+            </p>
+            <div style="display:flex; flex-wrap:wrap; gap:10px;">
+              <button class="btn btn-primary" type="button" onclick="runChallenge('lsb')">Launch Sample CTF Scan</button>
+              <button class="btn btn-outline" type="button" onclick="go('results')">Jump to Workbench</button>
+            </div>
+          </div>
+
+          <div>
+            <span class="field-label">Built-in CTF Challenge Presets (1-Click)</span>
+            <div class="sample-strip">
+              <button class="sample-card" type="button" onclick="runChallenge('lsb')">
+                <strong>PRAVIN-952006.png</strong>
+                <span>LSB · zsteg flag</span>
+              </button>
+              <button class="sample-card" type="button" onclick="runChallenge('zip')">
+                <strong>trailer_note.png</strong>
+                <span>Appended ZIP · binwalk</span>
+              </button>
+              <button class="sample-card" type="button" onclick="runChallenge('exif')">
+                <strong>archive_exif.jpg</strong>
+                <span>EXIF Comment · exiftool</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="display:flex; flex-direction:column; justify-content:space-between; gap:14px;">
+          <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Drop image to analyze" onclick="document.getElementById('fileInput').click()">
+            <input id="fileInput" type="file" accept=".png,.jpg,.jpeg,.bmp,.gif,.webp" hidden />
+            <div class="mono" style="font-size:1.35rem; font-weight:700; color:var(--crimson); margin-bottom:6px;">[ DROP EVIDENCE ]</div>
+            <strong style="display:block; margin-bottom:4px;">Drop any real image here or click to browse</strong>
+            <div class="muted" style="font-size:0.83rem;">PNG · JPEG · BMP · GIF · WEBP · Max 20 MB</div>
+            <div class="muted mono" style="font-size:0.72rem; margin-top:8px;">Real client-side SHA-256, 32 bit planes &amp; hex dump run right in this prototype</div>
+          </div>
+
+          <div>
+            <label class="field-label" for="passphrase">Optional Passphrase (steghide / outguess)</label>
+            <div style="display:flex; gap:8px;">
+              <input class="input" id="passphrase" type="password" placeholder="sakura_ctf_2026" autocomplete="off" />
+              <button class="btn btn-outline btn-sm" id="pwToggle" type="button" onclick="togglePassphrase()">Show</button>
+            </div>
+          </div>
+
+          <div id="uploadError" style="display:none; color:var(--crimson); font-size:0.82rem; font-weight:600;"></div>
+
+          <button class="btn btn-primary" style="width:100%;" type="button" onclick="runChallenge('lsb')">Analyze Image</button>
+        </div>
+      </div>
+
+      <div class="wave-divider" aria-hidden="true"></div>
+
+      <div class="spec-strip">
+        <div class="spec-box">
+          <div class="spec-num">01 / HEADER &amp; CRC</div>
+          <strong style="display:block; margin:4px 0;">Structure Checks</strong>
+          <div class="muted" style="font-size:0.82rem;"><code>file</code>, <code>exiftool</code>, and <code>pngcheck</code> catch forged heights and metadata tags.</div>
+        </div>
+        <div class="spec-box">
+          <div class="spec-num">02 / CARVING</div>
+          <strong style="display:block; margin:4px 0;">Payload Extraction</strong>
+          <div class="muted" style="font-size:0.82rem;"><code>strings</code>, <code>zsteg</code>, <code>steghide</code>, and <code>binwalk</code> surface hidden flags and archives.</div>
+        </div>
+        <div class="spec-box">
+          <div class="spec-num">03 / 32 PLANES</div>
+          <strong style="display:block; margin:4px 0;">Real Bit Planes</strong>
+          <div class="muted" style="font-size:0.82rem;">Actual R, G, B, Alpha × bits 0–7 rendered on canvas with LSB Compare mode.</div>
+        </div>
+        <div class="spec-box">
+          <div class="spec-num">04 / RAW HEX</div>
+          <strong style="display:block; margin:4px 0;">Byte Inspector</strong>
+          <div class="muted" style="font-size:0.82rem;">Live ASCII/hex search with highlighted <code>TARTARUS{...}</code> flag jump.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================================================================
+         2. ANALYSIS IN PROGRESS (Live Pipeline Stage Feed)
+         =================================================================== -->
+    <section class="screen" id="screen-analysis">
+      <div class="card" style="margin-bottom:16px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:14px;">
+        <div style="display:flex; align-items:center; gap:14px;">
+          <svg class="spin" width="44" height="44" viewBox="0 0 44 44" aria-label="Analyzing">
+            <circle cx="22" cy="22" r="17" fill="none" stroke="var(--line)" stroke-width="4.5" />
+            <path d="M22 5 A17 17 0 0 1 39 22" fill="none" stroke="var(--crimson)" stroke-width="4.5" stroke-linecap="round" />
+          </svg>
+          <div>
+            <h2 class="display-md" style="margin:0;">Analyzing <code id="analysisFilename">PRAVIN-952006.png</code></h2>
+            <div class="muted" style="font-size:0.86rem;" id="analysisSubtitle">Worker streaming results · 6 of 8 analyzers complete · 24h auto-delete enabled</div>
+          </div>
+        </div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button class="btn btn-primary btn-sm" type="button" onclick="go('results')">Open Results</button>
+          <button class="btn btn-outline btn-sm" type="button" onclick="replayAnalysis()">Replay Stream</button>
+          <button class="btn btn-ghost btn-sm" type="button" onclick="go('landing')">Cancel</button>
+        </div>
+      </div>
+
+      <div class="stage-bar">
+        <div class="stage-step done"><strong>1. Validated</strong><div class="muted">Magic bytes &amp; &lt;20 MB</div></div>
+        <div class="stage-step done"><strong>2. Hashed</strong><div class="muted">SHA-256 recorded</div></div>
+        <div class="stage-step active"><strong>3. Analyzers (6/8)</strong><div class="muted">zsteg hit · binwalk live</div></div>
+        <div class="stage-step"><strong>4. 32 Bit Planes</strong><div class="muted">R/G/B/A × 0–7 ready</div></div>
+      </div>
+
+      <div class="pipeline-grid" id="analysisGrid"></div>
+    </section>
+
+    <!-- ===================================================================
+         3. RESULTS WORKBENCH (Dossier + Flag Hunter + 4 Tabs)
+         =================================================================== -->
+    <section class="screen" id="screen-results">
+      <div class="dossier-header">
+        <div class="dossier-left">
+          <canvas id="evidenceThumb" class="evidence-thumb" width="64" height="64" aria-label="Analyzed image preview"></canvas>
+          <div style="min-width:0;">
+            <h2 class="display-md" style="margin:0 0 6px; word-break:break-word;"><code id="resFilename">PRAVIN-952006.png</code></h2>
+            <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+              <span class="stamp s-found" id="resFindingStamp">● 2 Findings</span>
+              <span class="pill" id="resMetaPill">PNG · 128×128</span>
+              <span class="pill pill-ttl">◷ Auto-deletes in 23h 58m</span>
+              <button class="hash-pill" type="button" onclick="copyText(currentCase.sha256, 'SHA-256 copied to clipboard')">
+                <span id="resHashShort">sha256: 4c91f2…8a0e</span><strong>Copy</strong>
+              </button>
+            </div>
+          </div>
+        </div>
+        <button class="btn btn-primary btn-sm" type="button" onclick="go('landing')">New Scan</button>
+      </div>
+
+      <!-- Flag Hunter Callout -->
+      <div class="flag-banner" id="flagBanner">
+        <div style="display:flex; flex-wrap:wrap; align-items:center; gap:10px;">
+          <span class="stamp s-found">FLAG DETECTED</span>
+          <span class="flag-code" id="resFlagText">TARTARUS{lsb_pixels_hide_the_truth_26}</span>
+        </div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button class="btn btn-primary btn-sm" type="button" onclick="copyText(currentCase.flag, 'Flag copied!')">Copy Flag</button>
+          <button class="btn btn-outline btn-sm" type="button" onclick="switchTab('hex'); jumpToFlag();">Jump to Hex</button>
+        </div>
+      </div>
+
+      <!-- Sliding Tabs (ArrowLeft / ArrowRight supported) -->
+      <div class="tabs" role="tablist" aria-label="Results views" id="resultTabs">
+        <button class="tab active" role="tab" aria-selected="true" data-tab="analyzers" type="button">Analyzers (8)</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="planes" type="button">Bit Planes (32)</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="hex" type="button">Hex &amp; ASCII</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="downloads" type="button">Downloads (2)</button>
+      </div>
+
+      <!-- Tab 1: Analyzers -->
+      <div class="tabpanel active" id="tab-analyzers" role="tabpanel">
+        <div class="filter-bar">
+          <span class="field-label" style="margin:0;">Filter state:</span>
+          <button class="btn btn-sm st-btn btn-secondary" data-st="all" type="button" onclick="filterTools('all')">All (8)</button>
+          <button class="btn btn-sm st-btn btn-ghost" data-st="found" type="button" onclick="filterTools('found')">Flag Found</button>
+          <button class="btn btn-sm st-btn btn-ghost" data-st="clean" type="button" onclick="filterTools('clean')">Clean</button>
+          <button class="btn btn-sm st-btn btn-ghost" data-st="run" type="button" onclick="filterTools('run')">Running</button>
+          <button class="btn btn-sm st-btn btn-ghost" data-st="err" type="button" onclick="filterTools('err')">Error</button>
+          <button class="btn btn-sm st-btn btn-ghost" data-st="timeout" type="button" onclick="filterTools('timeout')">Timeout</button>
+        </div>
+        <div class="pipeline-grid" id="resultsAnalyzers"></div>
+      </div>
+
+      <!-- Tab 2: Bit Planes (32 real canvases: R, G, B, A x 0-7) -->
+      <div class="tabpanel" id="tab-planes" role="tabpanel">
+        <div class="card-flat">
+          <div class="filter-bar">
+            <span class="field-label" style="margin:0;">Channel:</span>
+            <button class="btn btn-sm ch-btn btn-secondary" data-ch="ALL" type="button" onclick="filterPlanes('ALL')">All (32)</button>
+            <button class="btn btn-sm ch-btn btn-ghost" data-ch="LSB" type="button" onclick="filterPlanes('LSB')">LSB Compare (4)</button>
+            <button class="btn btn-sm ch-btn btn-ghost" data-ch="R" type="button" onclick="filterPlanes('R')">Red (8)</button>
+            <button class="btn btn-sm ch-btn btn-ghost" data-ch="G" type="button" onclick="filterPlanes('G')">Green (8)</button>
+            <button class="btn btn-sm ch-btn btn-ghost" data-ch="B" type="button" onclick="filterPlanes('B')">Blue (8)</button>
+            <button class="btn btn-sm ch-btn btn-ghost" data-ch="A" type="button" onclick="filterPlanes('A')">Alpha (8)</button>
+            <span class="muted" style="font-size:0.78rem; margin-left:auto;">Actual extracted bit-plane images · Click any tile to zoom</span>
+          </div>
+          <div class="plane-grid" id="planeGrid"></div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Hex & ASCII Inspector -->
+      <div class="tabpanel" id="tab-hex" role="tabpanel">
+        <div class="filter-bar">
+          <input class="input" id="hexSearch" type="text" placeholder="Search ASCII or hex (e.g. TARTARUS, IHDR, 50 4B)" style="max-width:340px;" oninput="renderHex()" />
+          <button class="btn btn-outline btn-sm" type="button" onclick="jumpToFlag()">Jump to Flag</button>
+          <span class="muted mono" id="hexStatus" style="font-size:0.76rem;">Click any byte to inspect decimal, binary &amp; ASCII.</span>
+        </div>
+        <div class="hex-note" id="hexPreviewNote"></div>
+        <div class="hex-box" id="hexBox"></div>
+      </div>
+
+      <!-- Tab 4: Downloads -->
+      <div class="tabpanel" id="tab-downloads" role="tabpanel">
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Artifact</th><th>Source</th><th>MIME</th><th>Size</th><th>Action</th></tr></thead>
+            <tbody>
+              <tr>
+                <td data-label="Artifact"><code>lsb_extracted.txt</code></td>
+                <td data-label="Source"><code>zsteg</code></td>
+                <td data-label="MIME">text/plain</td>
+                <td data-label="Size">39 B</td>
+                <td data-label="Action"><button class="btn btn-outline btn-sm" type="button" onclick="downloadFlagArtifact()">Download</button></td>
+              </tr>
+              <tr>
+                <td data-label="Artifact"><code>forensic_report.json</code></td>
+                <td data-label="Source"><code>tartarus</code></td>
+                <td data-label="MIME">application/json</td>
+                <td data-label="Size">1.1 KB</td>
+                <td data-label="Action"><button class="btn btn-outline btn-sm" type="button" onclick="downloadJsonReport()">Download</button></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================================================================
+         4. HISTORY (24h TTL Casebook + Empty State)
+         =================================================================== -->
+    <section class="screen" id="screen-history">
+      <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; margin-bottom:16px;">
+        <div>
+          <h2 class="display-md">Scan History</h2>
+          <div class="muted" style="font-size:0.88rem;">Local workbench scans — all uploads and artifacts auto-delete after 24 hours.</div>
+        </div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <input class="input" id="historySearch" type="text" placeholder="Filter filename..." style="width:200px;" oninput="renderHistory()" />
+          <button class="btn btn-outline btn-sm" type="button" onclick="historyEmpty=!historyEmpty; renderHistory();">Toggle Empty State</button>
+        </div>
+      </div>
+      <div id="historyContent"></div>
+    </section>
+
+    <!-- ===================================================================
+         5. WIKI INDEX
+         =================================================================== -->
+    <section class="screen" id="screen-wiki">
+      <h2 class="display-md">Steganography Wiki</h2>
+      <p class="muted" style="margin:0 0 18px;">Field guides written by OpenCode ’26 contributors for real CTF image forensics.</p>
+      <div class="pipeline-grid" style="grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));">
+        <div class="card">
+          <span class="stamp s-found" style="margin-bottom:8px;">LSB</span>
+          <h3 style="margin:6px 0;">LSB Steganography &amp; Bit Planes</h3>
+          <p class="muted" style="font-size:0.88rem;">How modifying bit 0 across R, G, B, and Alpha hides flags invisibly — and how visual bit-plane inspection exposes them.</p>
+          <button class="btn btn-primary btn-sm" type="button" onclick="go('article')">Read Article</button>
+        </div>
+        <div class="card">
+          <span class="stamp s-clean" style="margin-bottom:8px;">PNG Chunks</span>
+          <h3 style="margin:6px 0;">IHDR Dimensions &amp; CRC32 Mismatches</h3>
+          <p class="muted" style="font-size:0.88rem;">Spotting cropped PNG heights and custom <code>tEXt</code> / <code>zTXt</code> chunks with <code>pngcheck</code>.</p>
+          <button class="btn btn-outline btn-sm" type="button" onclick="go('article')">Read Guide</button>
+        </div>
+        <div class="card">
+          <span class="stamp s-run" style="margin-bottom:8px;">Carving</span>
+          <h3 style="margin:6px 0;">Trailing Archives After IEND / FFD9</h3>
+          <p class="muted" style="font-size:0.88rem;">Why image decoders ignore bytes appended past EOF and how <code>binwalk</code> carves hidden ZIPs.</p>
+          <button class="btn btn-outline btn-sm" type="button" onclick="go('cheatsheet')">Open Cheatsheet</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================================================================
+         5b. WIKI ARTICLE (Grounded in docs/wiki/lsb-steganography.md)
+         =================================================================== -->
+    <section class="screen" id="screen-article">
+      <button class="btn btn-ghost btn-sm" style="margin-bottom:14px;" type="button" onclick="go('wiki')">← Back to Wiki</button>
+      <div class="wiki-article-grid">
+        <aside class="card-flat toc-box">
+          <span class="field-label">On This Page</span>
+          <div style="display:grid; gap:6px; font-size:0.84rem;">
+            <a href="#sec-how" style="color:var(--ink); text-decoration:none;">1. How LSB Works</a>
+            <a href="#sec-spot" style="color:var(--ink-muted); text-decoration:none;">2. Spotting LSB Visually</a>
+            <a href="#sec-cli" style="color:var(--ink-muted); text-decoration:none;">3. CLI Verification</a>
+          </div>
+          <hr style="border:none; border-top:1px solid var(--line); margin:12px 0;" />
+          <button class="btn btn-primary btn-sm" style="width:100%;" type="button" onclick="go('results'); switchTab('planes');">Try Bit-Plane Viewer</button>
+        </aside>
+
+        <article class="card">
+          <span class="stamp s-found">LSB Steganography</span>
+          <h2 class="display-md" style="margin-top:10px;">LSB Steganography &amp; Bit-Plane Analysis</h2>
+          <p class="muted">Least Significant Bit (LSB) steganography replaces bit 0 of each colour channel (Red, Green, Blue, or Alpha) with payload bits. Changing a channel value by ±1 is invisible to the human eye, yet stores 3–4 bits per pixel.</p>
+
+          <h3 id="sec-how" style="margin:18px 0 6px;">1. How LSB Works</h3>
+          <p class="muted">In an 8-bit PNG pixel, bit 7 (MSB) carries the coarse image structure while bit 0 (LSB) carries fine noise. Extracting bit 0 into a pure black-and-white canvas turns hidden sequential payloads into sharp geometric bands.</p>
+
+          <h3 id="sec-spot" style="margin:18px 0 6px;">2. Spotting LSB Visually</h3>
+          <p class="muted">Open the <strong>Bit Planes (32)</strong> tab in Tartarus and switch to <strong>LSB Compare (4)</strong> to view Red 0, Green 0, Blue 0, and Alpha 0 side-by-side. Sudden sharp blocks or bars at the top edge almost always indicate embedded text.</p>
+
+          <h3 id="sec-cli" style="margin:18px 0 6px;">3. CLI Verification</h3>
+          <pre class="tool-out" style="margin:8px 0 0;">zsteg -a PRAVIN-952006.png
+# b1,r,lsb,xy  .. text: "TARTARUS{lsb_pixels_hide_the_truth_26}"</pre>
+        </article>
+      </div>
+    </section>
+
+    <!-- ===================================================================
+         6. CHEATSHEET (Live Filename Substitution + Search)
+         =================================================================== -->
+    <section class="screen" id="screen-cheatsheet">
+      <div style="display:flex; flex-wrap:wrap; align-items:flex-end; justify-content:space-between; gap:14px; margin-bottom:16px;">
+        <div>
+          <h2 class="display-md">CTF CLI Cheatsheet</h2>
+          <div class="muted" style="font-size:0.88rem;">Set your target filename once — every command updates automatically.</div>
+        </div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <input class="input" id="cheatFile" type="text" value="challenge.png" aria-label="Target filename" style="width:180px;" oninput="renderCheats()" />
+          <input class="input" id="cheatFilter" type="text" placeholder="Filter tool or task..." style="width:200px;" oninput="renderCheats()" />
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Tool</th><th>Category</th><th>Command</th><th>Copy</th></tr></thead>
+          <tbody id="cheatBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ===================================================================
+         7. 404 NOT FOUND
+         =================================================================== -->
+    <section class="screen" id="screen-404">
+      <div class="card" style="max-width:520px; margin:36px auto; text-align:center; padding:36px 24px;">
+        <div class="logo-slot" style="width:56px; height:56px; font-size:11px; margin:0 auto 14px;">LOGO</div>
+        <span class="stamp s-err">Error 404</span>
+        <h2 class="display-md" style="margin:12px 0 8px;">Case Not Found</h2>
+        <p class="muted" style="margin:0 0 20px;">This scan link does not exist or has passed its 24-hour auto-deletion window.</p>
+        <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap;">
+          <button class="btn btn-primary" type="button" onclick="go('landing')">Back to Upload</button>
+          <button class="btn btn-outline" type="button" onclick="go('history')">Open History</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================================================================
+         8. 429 RATE LIMITED
+         =================================================================== -->
+    <section class="screen" id="screen-429">
+      <div class="card" style="max-width:520px; margin:36px auto; text-align:center; padding:36px 24px;">
+        <div class="logo-slot" style="width:56px; height:56px; font-size:11px; margin:0 auto 14px;">LOGO</div>
+        <span class="stamp s-run">HTTP 429 · Rate Limited</span>
+        <h2 class="display-md" style="margin:12px 0 8px;">Worker Cooldown Active</h2>
+        <p class="muted" style="margin:0 0 18px;">You reached the upload burst limit (10 scans / min). Existing results remain viewable while the timer resets.</p>
+        <div class="pill pill-ttl" style="margin-bottom:20px;" id="cooldownPill">◷ Retry in 00:42</div>
+        <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap;">
+          <button class="btn btn-primary" type="button" onclick="go('results')">View Active Results</button>
+          <button class="btn btn-outline" type="button" onclick="go('landing')">Return to Upload</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- FOOTER (faithful to frontend/src/components/Footer.jsx + LOGO placeholder) -->
+  <footer>
+    <div class="footer-inner">
+      <div style="display:flex; align-items:center; gap:10px;">
+        <span class="logo-slot" style="width:24px; height:24px; font-size:6px;">LOGO</span>
+        <span>Tartarus — Open-Source Steganalysis Toolkit</span>
+      </div>
+      <span>Nothing stays hidden in the abyss.</span>
+    </div>
+  </footer>
+
+  <!-- Prototype Screen Switcher (hidden automatically with ?controls=0) -->
+  <aside class="proto-drawer" id="protoDrawer" aria-label="Prototype screen switcher">
+    <div class="proto-menu" id="protoMenu">
+      <span class="field-label" style="margin:0;">Jump to Prototype Screen</span>
+      <div class="proto-grid">
+        <button class="btn btn-ghost btn-sm" type="button" onclick="go('landing')">Landing</button>
+        <button class="btn btn-ghost btn-sm" type="button" onclick="go('analysis')">Analysis</button>
+        <button class="btn btn-ghost btn-sm" type="button" onclick="go('results')">Results</button>
+        <button class="btn btn-ghost btn-sm" type="button" onclick="go('history')">History</button>
+        <button class="btn btn-ghost btn-sm" type="button" onclick="go('wiki')">Wiki</button>
+        <button class="btn btn-ghost btn-sm" type="button" onclick="go('article')">Article</button>
+        <button class="btn btn-ghost btn-sm" type="button" onclick="go('cheatsheet')">Cheatsheet</button>
+        <button class="btn btn-ghost btn-sm" type="button" onclick="go('404')">404</button>
+        <button class="btn btn-ghost btn-sm" type="button" onclick="go('429')">429</button>
+        <button class="btn btn-outline btn-sm" type="button" onclick="location.href='components.html'">Components</button>
+      </div>
+    </div>
+    <button class="btn btn-secondary btn-sm" type="button" onclick="document.getElementById('protoMenu').classList.toggle('open')">Screens ▴</button>
+  </aside>
+
+  <!-- Bit-Plane Forensic Magnifier Modal -->
+  <div class="modal-backdrop" id="planeModal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" onclick="if(event.target===this) closeModal()">
+    <div class="modal">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:12px;">
+        <strong id="modalTitle">Bit Plane</strong>
+        <div style="display:flex; gap:6px;">
+          <button class="btn btn-outline btn-sm" type="button" onclick="invertModalCanvas()">Invert</button>
+          <button class="btn btn-ghost btn-sm" type="button" onclick="closeModal()">✕ Close (Esc)</button>
+        </div>
+      </div>
+      <canvas id="modalCanvas" width="128" height="128"></canvas>
+      <div class="muted" id="modalMeta" style="margin-top:10px; font-size:0.84rem;"></div>
+    </div>
+  </div>
+
+  <div class="toast-bar" id="toastBar" role="status"></div>
+
+  <script>
+    const CASES = {
+      lsb: {
+        filename: "PRAVIN-952006.png",
+        meta: "PNG · 128×128 · RGBA",
+        sha256: "4c91f2a8b7d3e5019c4b2f8d6a1e3c7b9d0f2a4e6c8b1d3f5a7c9e0b2d4f8a0e",
+        flag: "TARTARUS{lsb_pixels_hide_the_truth_26}",
+        suspectCh: "R",
+        analyzers: [
+          { name: "file", state: "clean", badge: "✓ Clean", ms: "11 ms", out: "PNG image data, 128 x 128, 8-bit/color RGBA, non-interlaced" },
+          { name: "exiftool", state: "clean", badge: "✓ Clean", ms: "38 ms", out: "Color Type: RGB with Alpha | Bit Depth: 8 | Comment: (none)" },
+          { name: "pngcheck", state: "clean", badge: "✓ Clean", ms: "24 ms", out: "OK: PRAVIN-952006.png (128x128, 32-bit RGB+alpha, all CRCs valid)." },
+          { name: "strings", state: "found", badge: "● Flag Found", ms: "49 ms", out: "0x0020: TARTARUS{lsb_pixels_hide_the_truth_26}" },
+          { name: "zsteg", state: "found", badge: "● Flag Found", ms: "136 ms", out: 'b1,r,lsb,xy .. text: "TARTARUS{lsb_pixels_hide_the_truth_26}"' },
+          { name: "steghide", state: "err", badge: "✕ Error", ms: "15 ms", out: "Unsupported container: steghide accepts JPEG, BMP, WAV, AU." },
+          { name: "binwalk", state: "run", badge: "◌ Running", ms: "0.7 s", out: "Scanning 0x0000 - 0x4200 for appended archive headers..." },
+          { name: "deep-carve", state: "timeout", badge: "◷ Timeout", ms: "10.0 s", out: "Worker 10s budget reached. Partial scan output preserved." },
+        ],
+      },
+      zip: {
+        filename: "trailer_note.png",
+        meta: "PNG · 256×256 · Trailing ZIP",
+        sha256: "9b22d104e8f3a6c1b9d7e5f3a1c8b6d4e2f0a9c7b5d3e1f9a7c5b3d1e9f72c4a",
+        flag: "TARTARUS{after_iend_lives_a_zip}",
+        suspectCh: "B",
+        analyzers: [
+          { name: "file", state: "clean", badge: "✓ Clean", ms: "12 ms", out: "PNG image data, 256 x 256, 8-bit/color RGB" },
+          { name: "exiftool", state: "clean", badge: "✓ Clean", ms: "41 ms", out: "Warning: [minor] Trailer data after PNG IEND chunk" },
+          { name: "pngcheck", state: "err", badge: "✕ Error", ms: "27 ms", out: "ERROR: additional data after IEND chunk (1420 bytes)" },
+          { name: "binwalk", state: "found", badge: "● Flag Found", ms: "118 ms", out: "0x3A10  Zip archive data -> secret.txt: TARTARUS{after_iend_lives_a_zip}" },
+          { name: "strings", state: "found", badge: "● Flag Found", ms: "44 ms", out: "PK\\x03\\x04 secret.txt TARTARUS{after_iend_lives_a_zip}" },
+          { name: "zsteg", state: "clean", badge: "✓ Clean", ms: "121 ms", out: "No ASCII payload in RGB LSB planes." },
+          { name: "steghide", state: "err", badge: "✕ Error", ms: "14 ms", out: "Unsupported container for PNG." },
+          { name: "deep-carve", state: "clean", badge: "✓ Clean", ms: "0.4 s", out: "Extracted 1 ZIP archive to Downloads tab." },
+        ],
+      },
+      exif: {
+        filename: "archive_exif.jpg",
+        meta: "JPEG · 640×480 · EXIF",
+        sha256: "3d84a912c6e1b5f0a2d8c4e6f1a3b5d7c9e1f3a5b7d9c1e3f5a7b9d1c3e50f91",
+        flag: "TARTARUS{exif_comment_in_plain_sight}",
+        suspectCh: "G",
+        analyzers: [
+          { name: "file", state: "clean", badge: "✓ Clean", ms: "9 ms", out: "JPEG image data, JFIF standard 1.01, Exif Standard" },
+          { name: "exiftool", state: "found", badge: "● Flag Found", ms: "32 ms", out: "User Comment : TARTARUS{exif_comment_in_plain_sight}" },
+          { name: "strings", state: "found", badge: "● Flag Found", ms: "39 ms", out: "0x0020: TARTARUS{exif_comment_in_plain_sight}" },
+          { name: "steghide", state: "clean", badge: "✓ Clean", ms: "61 ms", out: "No embedded steghide payload with empty passphrase." },
+          { name: "binwalk", state: "clean", badge: "✓ Clean", ms: "88 ms", out: "No trailing archives past FFD9." },
+          { name: "pngcheck", state: "err", badge: "✕ Error", ms: "11 ms", out: "Not a PNG file (JPEG container)." },
+          { name: "zsteg", state: "err", badge: "✕ Error", ms: "12 ms", out: "zsteg supports PNG/BMP only." },
+          { name: "deep-carve", state: "clean", badge: "✓ Clean", ms: "0.3 s", out: "Completed with 0 carved blobs." },
+        ],
+      },
+    };
+
+    const CHEAT_ROWS = [
+      ["exiftool", "Metadata", "exiftool -a -u -g1 {{FILE}}"],
+      ["pngcheck", "Chunks", "pngcheck -vtp7f {{FILE}}"],
+      ["zsteg", "LSB", "zsteg -a {{FILE}}"],
+      ["steghide", "Passphrase", "steghide extract -sf {{FILE}} -p sakura_ctf_2026"],
+      ["binwalk", "Carving", "binwalk -e {{FILE}}"],
+      ["strings", "ASCII", "strings -n 6 {{FILE}} | grep -i TARTARUS"],
+      ["xxd", "Hex", "xxd {{FILE}} | head -n 40"],
+    ];
+
+    const HEX_PREVIEW_LIMIT = 4096;
+    let currentCase = CASES.lsb;
+    let currentToolFilter = "all";
+    let currentChannel = "ALL";
+    let historyEmpty = false;
+    let hexBytes = [];
+    let hexTotalBytes = 0;
+    let hexIsSample = true;
+    let flagStart = 32;
+    let flagEnd = 70;
+    let planeDataCache = [];
+
+    function escHtml(s) {
+      return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    }
+
+    function showToast(msg) {
+      const el = document.getElementById("toastBar");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(showToast._t);
+      showToast._t = setTimeout(() => el.classList.remove("show"), 2300);
+    }
+
+    function copyText(txt, msg) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).catch(() => {});
+      }
+      showToast(msg || "Copied!");
+    }
+
+    function toggleTheme() {
+      const isDark = document.documentElement.classList.toggle("dark");
+      document.getElementById("themeBtn").textContent = isDark ? "Light" : "Dark";
+    }
+
+    function togglePassphrase() {
+      const inp = document.getElementById("passphrase");
+      const btn = document.getElementById("pwToggle");
+      const show = inp.type === "password";
+      inp.type = show ? "text" : "password";
+      btn.textContent = show ? "Hide" : "Show";
+    }
+
+    function go(route) {
+      document.querySelectorAll(".screen").forEach((s) => s.classList.remove("active"));
+      const target = document.getElementById("screen-" + route) || document.getElementById("screen-landing");
+      target.classList.add("active");
+      const navRoute = route === "article" ? "wiki" : route;
+      document.querySelectorAll(".nav-link").forEach((b) => b.classList.toggle("active", b.dataset.route === navRoute));
+      document.getElementById("protoMenu").classList.remove("open");
+      location.hash = "#" + route;
+      window.scrollTo({ top: 0, behavior: "instant" });
+    }
+
+    function buildHexFromFlag(flagStr) {
+      const header = [
+        0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0x00,0x00,0x00,0x0d,0x49,0x48,0x44,0x52,
+        0x00,0x00,0x00,0x80,0x00,0x00,0x00,0x80,0x08,0x06,0x00,0x00,0x00,0xc3,0x3e,0x61,
+      ];
+      const flagBytes = Array.from(flagStr).map((c) => c.charCodeAt(0) & 0xff);
+      const trailer = [0x00,0x00,0x00,0x00,0x49,0x45,0x4e,0x44,0xae,0x42,0x60,0x82];
+      flagStart = header.length;
+      flagEnd = header.length + flagBytes.length - 1;
+      hexBytes = header.concat(flagBytes, trailer);
+      hexTotalBytes = hexBytes.length;
+      hexIsSample = true;
+    }
+
+    function loadCase(c, customImageData) {
+      currentCase = c;
+      document.getElementById("analysisFilename").textContent = c.filename;
+      document.getElementById("resFilename").textContent = c.filename;
+      document.getElementById("resMetaPill").textContent = c.meta;
+      document.getElementById("resHashShort").textContent = `sha256: ${c.sha256.slice(0, 6)}…${c.sha256.slice(-4)}`;
+      const foundCount = c.analyzers.filter((a) => a.state === "found").length;
+      const stampEl = document.getElementById("resFindingStamp");
+      stampEl.textContent = foundCount ? `● ${foundCount} Findings` : (c.isRealUpload ? "✓ Local Clean" : "✓ Clean");
+      stampEl.className = foundCount ? "stamp s-found" : "stamp s-clean";
+      document.getElementById("flagBanner").style.display = c.flag ? "flex" : "none";
+      if (c.flag) document.getElementById("resFlagText").textContent = c.flag;
+
+      if (!c.isRealUpload) buildHexFromFlag(c.flag || "NO_EMBEDDED_FLAG_FOUND");
+      renderAnalyzers("analysisGrid", c.analyzers);
+      filterTools("all");
+      buildBitPlanes(customImageData || buildSyntheticImage(c.suspectCh));
+      renderHex();
+    }
+
+    function runChallenge(key) {
+      loadCase(CASES[key] || CASES.lsb);
+      go("analysis");
+    }
+
+    function replayAnalysis() {
+      const sub = document.getElementById("analysisSubtitle");
+      sub.textContent = "Worker streaming results · 2 of 8 analyzers complete...";
+      setTimeout(() => { sub.textContent = "Worker streaming results · 6 of 8 analyzers complete · 24h auto-delete enabled"; }, 650);
+    }
+
+    function renderAnalyzers(id, list) {
+      const container = document.getElementById(id);
+      container.innerHTML = list.map((a, idx) => `
+        <div class="tool-card t-${a.state}">
+          <div class="tool-head">
+            <strong class="mono">${escHtml(a.name)}</strong>
+            <span class="stamp s-${a.state}">${escHtml(a.badge)}</span>
+          </div>
+          <div style="display:flex; justify-content:space-between; align-items:center; font-size:0.76rem;" class="muted">
+            <span>Elapsed: ${escHtml(a.ms)}</span>
+            <button class="btn btn-ghost btn-sm js-copy-analyzer" data-idx="${idx}" style="padding:2px 8px; font-size:0.72rem;" type="button">Copy</button>
+          </div>
+          <pre class="tool-out">${escHtml(a.out)}</pre>
+        </div>
+      `).join("");
+      container.querySelectorAll(".js-copy-analyzer").forEach((btn) => {
+        const item = list[Number(btn.dataset.idx)];
+        btn.addEventListener("click", () => copyText(item.out, `${item.name} output copied`));
+      });
+    }
+
+    function filterTools(st) {
+      currentToolFilter = st;
+      document.querySelectorAll(".st-btn").forEach((b) => {
+        const active = b.dataset.st === st;
+        b.classList.toggle("btn-secondary", active);
+        b.classList.toggle("btn-ghost", !active);
+      });
+      const list = st === "all" ? currentCase.analyzers : currentCase.analyzers.filter((a) => a.state === st);
+      renderAnalyzers("resultsAnalyzers", list);
+    }
+
+    function switchTab(tabId) {
+      document.querySelectorAll("#resultTabs .tab").forEach((t) => {
+        const active = t.dataset.tab === tabId;
+        t.classList.toggle("active", active);
+        t.setAttribute("aria-selected", active ? "true" : "false");
+      });
+      document.querySelectorAll(".tabpanel").forEach((p) => p.classList.toggle("active", p.id === "tab-" + tabId));
+    }
+
+    document.querySelectorAll("#resultTabs .tab").forEach((t) => {
+      t.addEventListener("click", () => switchTab(t.dataset.tab));
+      t.addEventListener("keydown", (e) => {
+        const tabs = Array.from(document.querySelectorAll("#resultTabs .tab"));
+        const idx = tabs.indexOf(t);
+        if (e.key === "ArrowRight") { const n = tabs[(idx + 1) % tabs.length]; n.focus(); switchTab(n.dataset.tab); }
+        if (e.key === "ArrowLeft") { const n = tabs[(idx - 1 + tabs.length) % tabs.length]; n.focus(); switchTab(n.dataset.tab); }
+      });
+    });
+
+    /* Real 32-plane canvas extraction (works on both sample AND real uploaded images) */
+    function buildSyntheticImage(suspectCh) {
+      const s = 96;
+      const c = document.createElement("canvas");
+      c.width = s; c.height = s;
+      const ctx = c.getContext("2d");
+      const img = ctx.createImageData(s, s);
+      for (let y = 0; y < s; y++) {
+        for (let x = 0; x < s; x++) {
+          const i = (y * s + x) * 4;
+          const dx = x - 48, dy = y - 48;
+          const d = Math.sqrt(dx * dx + dy * dy);
+          let r = Math.min(255, Math.floor((x / s) * 195 + 30));
+          let g = Math.min(255, Math.floor((y / s) * 165 + 40));
+          let b = Math.min(255, Math.max(0, Math.floor((1 - d / 72) * 200 + 30)));
+          let a = 255;
+          const band = (y >= 10 && y <= 24 && x >= 10 && x <= 86 && ((x + y) % 3 !== 0)) ? 1 : ((x * 5 + y * 11) % 7 === 0 ? 1 : 0);
+          if (suspectCh === "R") r = (r & 0xfe) | band;
+          if (suspectCh === "G") g = (g & 0xfe) | band;
+          if (suspectCh === "B") b = (b & 0xfe) | band;
+          if ((x + y * 3) % 17 === 0) a = 254;
+          img.data[i] = r; img.data[i + 1] = g; img.data[i + 2] = b; img.data[i + 3] = a;
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+      return img;
+    }
+
+    function buildBitPlanes(src) {
+      // Draw thumbnail on dossier header
+      const thumb = document.getElementById("evidenceThumb");
+      const tmp = document.createElement("canvas");
+      tmp.width = src.width; tmp.height = src.height;
+      tmp.getContext("2d").putImageData(src, 0, 0);
+      const tctx = thumb.getContext("2d");
+      tctx.clearRect(0, 0, thumb.width, thumb.height);
+      tctx.drawImage(tmp, 0, 0, thumb.width, thumb.height);
+
+      const channels = [
+        { key: "R", name: "Red", offset: 0 },
+        { key: "G", name: "Green", offset: 1 },
+        { key: "B", name: "Blue", offset: 2 },
+        { key: "A", name: "Alpha", offset: 3 },
+      ];
+      planeDataCache = [];
+      for (const ch of channels) {
+        for (let bit = 0; bit <= 7; bit++) {
+          const c = document.createElement("canvas");
+          c.width = src.width; c.height = src.height;
+          const cx = c.getContext("2d");
+          const out = cx.createImageData(src.width, src.height);
+          for (let i = 0; i < src.data.length; i += 4) {
+            const v = ((src.data[i + ch.offset] >> bit) & 1) ? 255 : 0;
+            out.data[i] = v; out.data[i + 1] = v; out.data[i + 2] = v; out.data[i + 3] = 255;
+          }
+          cx.putImageData(out, 0, 0);
+          planeDataCache.push({
+            ch: ch.key, name: ch.name, bit, canvas: c,
+            suspect: ch.key === currentCase.suspectCh && bit === 0,
+          });
+        }
+      }
+      filterPlanes("ALL");
+    }
+
+    function filterPlanes(ch) {
+      currentChannel = ch;
+      document.querySelectorAll(".ch-btn").forEach((b) => {
+        const active = b.dataset.ch === ch;
+        b.classList.toggle("btn-secondary", active);
+        b.classList.toggle("btn-ghost", !active);
+      });
+      const grid = document.getElementById("planeGrid");
+      grid.classList.toggle("lsb-compare", ch === "LSB");
+      grid.innerHTML = "";
+      const list = ch === "ALL"
+        ? planeDataCache
+        : ch === "LSB"
+          ? planeDataCache.filter((p) => p.bit === 0)
+          : planeDataCache.filter((p) => p.ch === ch);
+
+      list.forEach((p) => {
+        const tile = document.createElement("button");
+        tile.type = "button";
+        tile.className = "plane-tile";
+        tile.onclick = () => openPlaneModal(p);
+        tile.appendChild(p.canvas);
+        const cap = document.createElement("div");
+        cap.className = "plane-cap";
+        cap.innerHTML = `<span>${p.name} · B${p.bit}</span>${p.suspect ? '<span style="color:var(--crimson);font-weight:700;">LSB!</span>' : '<span class="muted">zoom</span>'}`;
+        tile.appendChild(cap);
+        grid.appendChild(tile);
+      });
+    }
+
+    function openPlaneModal(p) {
+      document.getElementById("modalTitle").textContent = `${p.name} Channel — Bit ${p.bit}${p.bit === 0 ? " (LSB)" : p.bit === 7 ? " (MSB)" : ""}`;
+      const mc = document.getElementById("modalCanvas");
+      mc.width = p.canvas.width; mc.height = p.canvas.height;
+      mc.getContext("2d").drawImage(p.canvas, 0, 0);
+      document.getElementById("modalMeta").textContent = p.suspect
+        ? "Structured LSB band detected along upper rows — classic sequential steganography signature."
+        : "Actual extracted pixel bit plane (non-flippable). Use Invert to inspect low-density specks.";
+      document.getElementById("planeModal").classList.add("open");
+    }
+
+    function invertModalCanvas() {
+      const mc = document.getElementById("modalCanvas");
+      const ctx = mc.getContext("2d");
+      const img = ctx.getImageData(0, 0, mc.width, mc.height);
+      for (let i = 0; i < img.data.length; i += 4) {
+        img.data[i] = 255 - img.data[i];
+        img.data[i + 1] = 255 - img.data[i + 1];
+        img.data[i + 2] = 255 - img.data[i + 2];
+      }
+      ctx.putImageData(img, 0, 0);
+    }
+
+    function closeModal() { document.getElementById("planeModal").classList.remove("open"); }
+
+    /* Hex & ASCII Inspector with live search */
+    function renderHex() {
+      const q = (document.getElementById("hexSearch").value || "").trim().toLowerCase();
+      const box = document.getElementById("hexBox");
+      const asciiFull = hexBytes.map((b) => (b >= 32 && b <= 126 ? String.fromCharCode(b) : ".")).join("");
+      const hitSet = new Set();
+      if (q) {
+        let pos = asciiFull.toLowerCase().indexOf(q);
+        while (pos !== -1) {
+          for (let k = pos; k < pos + q.length; k++) hitSet.add(k);
+          pos = asciiFull.toLowerCase().indexOf(q, pos + 1);
+        }
+        const hexClean = q.replace(/\s+/g, "");
+        if (/^[0-9a-f]{2,}$/.test(hexClean) && hexClean.length % 2 === 0) {
+          const seq = hexClean.match(/../g).map((h) => parseInt(h, 16));
+          for (let i = 0; i <= hexBytes.length - seq.length; i++) {
+            if (seq.every((v, j) => hexBytes[i + j] === v)) {
+              for (let j = 0; j < seq.length; j++) hitSet.add(i + j);
+            }
+          }
+        }
+      }
+      let html = "";
+      for (let off = 0; off < hexBytes.length; off += 16) {
+        const slice = hexBytes.slice(off, off + 16);
+        const bytesHtml = slice.map((b, j) => {
+          const idx = off + j;
+          const cls = hitSet.has(idx) ? "hb hit" : (idx >= flagStart && idx <= flagEnd ? "hb flag" : "hb");
+          const hx = b.toString(16).padStart(2, "0").toUpperCase();
+          return `<span class="${cls}" onclick="inspectByte(${idx}, ${b})">${hx}</span>`;
+        }).join(" ");
+        const ascii = escHtml(slice.map((b) => (b >= 32 && b <= 126 ? String.fromCharCode(b) : ".")).join(""));
+        html += `<div class="hex-row"><span class="hex-off">0x${off.toString(16).padStart(6, "0")}</span><span class="hex-bytes">${bytesHtml}</span><span class="hex-ascii">${ascii}</span></div>`;
+      }
+      box.innerHTML = html;
+      const note = document.getElementById("hexPreviewNote");
+      if (note) {
+        if (hexIsSample) {
+          note.textContent = `Showing sample binary slice (${hexBytes.length} bytes) — drop any real image to inspect up to ${HEX_PREVIEW_LIMIT.toLocaleString()} raw bytes locally.`;
+        } else if (hexTotalBytes > HEX_PREVIEW_LIMIT) {
+          note.textContent = `Browser preview cap: showing first ${HEX_PREVIEW_LIMIT.toLocaleString()} of ${hexTotalBytes.toLocaleString()} bytes. Search and Jump to Flag only inspect this preview window (full-file byte search runs on the Tartarus backend).`;
+        } else {
+          note.textContent = `Showing all ${hexTotalBytes.toLocaleString()} bytes of ${currentCase.filename} (local browser preview).`;
+        }
+      }
+    }
+
+    function inspectByte(idx, b) {
+      const ch = b >= 32 && b <= 126 ? `'${String.fromCharCode(b)}'` : "non-printable";
+      document.getElementById("hexStatus").textContent =
+        `Offset 0x${idx.toString(16).padStart(4, "0")} · Hex 0x${b.toString(16).padStart(2, "0").toUpperCase()} · Dec ${b} · Bin ${b.toString(2).padStart(8, "0")} · ASCII ${ch}`;
+    }
+
+    function jumpToFlag() {
+      if (flagStart < 0 || flagStart >= hexBytes.length) {
+        showToast(hexTotalBytes > HEX_PREVIEW_LIMIT
+          ? `Flag is outside the ${HEX_PREVIEW_LIMIT.toLocaleString()}-byte browser preview window.`
+          : "No flag offset found in hex preview.");
+        return;
+      }
+      inspectByte(flagStart, hexBytes[flagStart] || 0);
+      const firstFlag = document.querySelector("#hexBox .hb.flag");
+      if (firstFlag) firstFlag.scrollIntoView({ block: "center", behavior: "smooth" });
+      showToast(`Jumped to offset 0x${flagStart.toString(16).padStart(4, "0")}`);
+    }
+
+    function downloadFlagArtifact() {
+      const blob = new Blob([(currentCase.flag || "No flag detected in local preview.") + "\n"], { type: "text/plain" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob); a.download = "lsb_extracted.txt"; a.click();
+      showToast("Downloaded lsb_extracted.txt");
+    }
+
+    function downloadJsonReport() {
+      const blob = new Blob([JSON.stringify(currentCase, null, 2)], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob); a.download = "forensic_report.json"; a.click();
+      showToast("Downloaded forensic_report.json");
+    }
+
+    /* Real client-side file upload analysis (strictly separated from mock presets) */
+    async function handleRealFile(file) {
+      const err = document.getElementById("uploadError");
+      if (file.size > 20 * 1024 * 1024) {
+        err.textContent = `File exceeds 20 MB maximum upload limit (${(file.size / (1024 * 1024)).toFixed(1)} MB).`;
+        err.style.display = "block";
+        return;
+      }
+      err.style.display = "none";
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let sha = "client_local_sha256_preview";
+      if (crypto.subtle) {
+        const digest = await crypto.subtle.digest("SHA-256", buf);
+        sha = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+      }
+      const ascii = new TextDecoder("latin1").decode(bytes.slice(0, 65536));
+      const flagMatch = ascii.match(/TARTARUS\{[^}\r\n]{1,80}\}/);
+      const url = URL.createObjectURL(file);
+      const im = new Image();
+      im.onload = () => {
+        const maxSide = 128;
+        const scale = Math.min(1, maxSide / Math.max(im.width, im.height));
+        const w = Math.max(16, Math.round(im.width * scale));
+        const h = Math.max(16, Math.round(im.height * scale));
+        const c = document.createElement("canvas");
+        c.width = w; c.height = h;
+        const ctx = c.getContext("2d");
+        ctx.drawImage(im, 0, 0, w, h);
+        const imgData = ctx.getImageData(0, 0, w, h);
+        URL.revokeObjectURL(url);
+
+        hexBytes = Array.from(bytes.slice(0, HEX_PREVIEW_LIMIT));
+        hexTotalBytes = bytes.length;
+        hexIsSample = false;
+        if (flagMatch && flagMatch.index < HEX_PREVIEW_LIMIT) {
+          flagStart = flagMatch.index;
+          flagEnd = Math.min(hexBytes.length - 1, flagMatch.index + flagMatch[0].length - 1);
+        } else {
+          flagStart = -1;
+          flagEnd = -1;
+        }
+
+        const backendNote = "Requires Tartarus backend worker — not executed in static browser prototype.";
+        loadCase({
+          filename: file.name,
+          meta: `${(file.type || "IMAGE").replace("image/", "").toUpperCase()} · ${im.width}×${im.height}`,
+          sha256: sha,
+          flag: flagMatch ? flagMatch[0] : "",
+          suspectCh: "",
+          isRealUpload: true,
+          analyzers: [
+            { name: "file", state: "clean", badge: "✓ Local", ms: "8 ms", out: `${file.type || "image"}, ${im.width} x ${im.height}, ${(file.size / 1024).toFixed(1)} KB (${bytes.length.toLocaleString()} bytes)` },
+            { name: "strings", state: flagMatch ? "found" : "clean", badge: flagMatch ? "● Flag Found" : "✓ Local", ms: "19 ms", out: flagMatch ? flagMatch[0] : "No TARTARUS{...} ASCII match in first 64 KB (client-side preview)." },
+            { name: "bit-planes", state: "clean", badge: "✓ Local", ms: "14 ms", out: `Extracted all 32 real R/G/B/A bit planes (${w}x${h} preview canvas) locally.` },
+            { name: "exiftool", state: "timeout", badge: "Backend Only", ms: "—", out: backendNote },
+            { name: "pngcheck", state: "timeout", badge: "Backend Only", ms: "—", out: backendNote },
+            { name: "zsteg", state: "timeout", badge: "Backend Only", ms: "—", out: backendNote },
+            { name: "steghide", state: "timeout", badge: "Backend Only", ms: "—", out: backendNote },
+            { name: "binwalk", state: "timeout", badge: "Backend Only", ms: "—", out: backendNote },
+          ],
+        }, imgData);
+        go("results");
+        showToast(`Analyzed ${file.name} locally!`);
+      };
+      im.src = url;
+    }
+
+    document.getElementById("fileInput").addEventListener("change", (e) => {
+      if (e.target.files[0]) handleRealFile(e.target.files[0]);
+    });
+    const dz = document.getElementById("dropzone");
+    dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("drag"); });
+    dz.addEventListener("dragleave", () => dz.classList.remove("drag"));
+    dz.addEventListener("drop", (e) => {
+      e.preventDefault(); dz.classList.remove("drag");
+      if (e.dataTransfer.files[0]) handleRealFile(e.dataTransfer.files[0]);
+    });
+
+    /* History & Cheatsheet */
+    function renderHistory() {
+      const box = document.getElementById("historyContent");
+      const q = (document.getElementById("historySearch")?.value || "").toLowerCase();
+      const rows = [
+        { key: "lsb", name: "PRAVIN-952006.png", fmt: "PNG · 128×128", badge: "● 2 Findings", cls: "s-found", ttl: "23h 58m" },
+        { key: "zip", name: "trailer_note.png", fmt: "PNG · 256×256", badge: "● 2 Findings", cls: "s-found", ttl: "21h 14m" },
+        { key: "exif", name: "archive_exif.jpg", fmt: "JPEG · 640×480", badge: "● 2 Findings", cls: "s-found", ttl: "18h 05m" },
+      ].filter((r) => r.name.toLowerCase().includes(q));
+
+      if (historyEmpty || rows.length === 0) {
+        box.innerHTML = `<div class="card" style="text-align:center; padding:34px 20px; border-style:dashed; box-shadow:none;">
+          <strong style="display:block; font-family:var(--font-display); font-size:1.25rem; margin-bottom:6px;">No Scans in History</strong>
+          <p class="muted" style="margin:0 0 14px;">Uploads auto-delete after 24 hours. Drop a CTF image or run a sample challenge to begin.</p>
+          <button class="btn btn-primary" type="button" onclick="runChallenge('lsb')">Launch Sample CTF Scan</button>
+        </div>`;
+        return;
+      }
+      box.innerHTML = `<div class="table-wrap"><table>
+        <thead><tr><th>Filename</th><th>Format</th><th>Result</th><th>Auto-Deletes In</th><th>Open</th></tr></thead>
+        <tbody>${rows.map((r) => `
+          <tr>
+            <td data-label="Filename"><code>${escHtml(r.name)}</code></td>
+            <td data-label="Format" class="muted">${escHtml(r.fmt)}</td>
+            <td data-label="Result"><span class="stamp ${r.cls}">${escHtml(r.badge)}</span></td>
+            <td data-label="Auto-Deletes In" class="mono">${escHtml(r.ttl)}</td>
+            <td data-label="Open"><button class="btn btn-outline btn-sm" type="button" onclick="loadCase(CASES['${r.key}']); go('results');">Open</button></td>
+          </tr>`).join("")}
+        </tbody>
+      </table></div>`;
+    }
+
+    function renderCheats() {
+      const fn = (document.getElementById("cheatFile")?.value || "challenge.png").trim() || "challenge.png";
+      const q = (document.getElementById("cheatFilter")?.value || "").trim().toLowerCase();
+      const rows = CHEAT_ROWS.filter(([t, cat, cmd]) =>
+        !q || t.toLowerCase().includes(q) || cat.toLowerCase().includes(q) || cmd.toLowerCase().includes(q)
+      );
+      const rendered = rows.map(([tool, cat, tmpl]) => ({ tool, cat, cmd: tmpl.replace("{{FILE}}", fn) }));
+      const tbody = document.getElementById("cheatBody");
+      tbody.innerHTML = rendered.map((r, idx) => `<tr>
+        <td data-label="Tool"><code>${escHtml(r.tool)}</code></td>
+        <td data-label="Category" class="muted">${escHtml(r.cat)}</td>
+        <td data-label="Command"><code>${escHtml(r.cmd)}</code></td>
+        <td data-label="Copy"><button class="btn btn-outline btn-sm js-copy-cheat" data-idx="${idx}" type="button">Copy</button></td>
+      </tr>`).join("");
+      tbody.querySelectorAll(".js-copy-cheat").forEach((btn) => {
+        const entry = rendered[Number(btn.dataset.idx)];
+        btn.addEventListener("click", () => copyText(entry.cmd, `${entry.tool} command copied`));
+      });
+    }
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeModal();
+      if ((e.key === "d" || e.key === "D") && !["INPUT", "TEXTAREA"].includes(document.activeElement.tagName)) {
+        toggleTheme();
+      }
+    });
+
+    /* Init */
+    loadCase(CASES.lsb);
+    renderHistory();
+    renderCheats();
+
+    const params = new URLSearchParams(location.search);
+    if (params.get("dark") === "1") {
+      document.documentElement.classList.add("dark");
+      document.getElementById("themeBtn").textContent = "Light";
+    }
+    if (params.get("controls") === "0") {
+      document.getElementById("protoDrawer").style.display = "none";
+    }
+    if (params.get("tab")) switchTab(params.get("tab"));
+    if (params.get("ch")) filterPlanes(params.get("ch"));
+    go((location.hash || "#landing").replace("#", ""));
+  </script>
+</body>
+</html>

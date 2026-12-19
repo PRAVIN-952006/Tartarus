@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TARTARUS — Component Library</title>
+  <style>
+    :root, .light {
+      color-scheme: light;
+      --paper: #faf5ea;
+      --paper-raised: #fffdf7;
+      --ink: #1c1714;
+      --ink-muted: #5c5249;
+      --line: #dccfb9;
+      --crimson: #b3152f;
+      --maroon: #6b1226;
+      --blossom: #f5c6d1;
+      --gold: #855a0c;
+      --green: #2f6842;
+      --grid-dot: rgba(28, 23, 20, 0.06);
+      --shadow: 3px 3px 0 #1c1714;
+      --shadow-sm: 2px 2px 0 #1c1714;
+      --font-display: "Shippori Mincho", Georgia, "Times New Roman", serif;
+      --font-sans: "Inter Variable", "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --r-sharp: 4px;
+      --r-card: 8px;
+      --r-pill: 999px;
+    }
+    .dark {
+      color-scheme: dark;
+      --paper: #16110f;
+      --paper-raised: #221a17;
+      --ink: #f5ecdd;
+      --ink-muted: #b8a999;
+      --line: #43352f;
+      --crimson: #f27083;
+      --maroon: #d9909b;
+      --blossom: #74394c;
+      --gold: #dfb252;
+      --green: #86c294;
+      --grid-dot: rgba(245, 236, 221, 0.05);
+      --shadow: 3px 3px 0 #43352f;
+      --shadow-sm: 2px 2px 0 #43352f;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh;
+      background-color: var(--paper);
+      background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px);
+      background-size: 20px 20px;
+      color: var(--ink); font-family: var(--font-sans); line-height: 1.5;
+    }
+    .wrap { max-width: 1220px; margin: 0 auto; padding: 18px 22px 26px; }
+    header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+      padding-bottom: 12px; border-bottom: 2px solid var(--ink); margin-bottom: 16px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .logo-slot {
+      border: 1.5px dashed var(--ink); border-radius: var(--r-sharp);
+      display: grid; place-items: center; font-family: var(--font-mono); font-weight: 700;
+      color: var(--ink); background: var(--paper-raised); flex-shrink: 0;
+    }
+    h1 { margin: 0; font-family: var(--font-display); font-size: 1.55rem; line-height: 1.1; }
+    h2 {
+      font-family: var(--font-display); font-size: 1.05rem; margin: 16px 0 8px;
+      padding-bottom: 4px; border-bottom: 1.5px solid var(--line);
+    }
+    .muted { color: var(--ink-muted); font-size: 0.82rem; }
+    .mono { font-family: var(--font-mono); }
+
+    /* Buttons mirroring frontend/src/styles/buttons.css */
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      padding: 7px 14px; border-radius: 6px; border: 1.5px solid transparent;
+      font-weight: 600; font-size: 0.84rem; cursor: pointer;
+      transition: background 140ms ease, transform 120ms ease;
+    }
+    .btn-primary { background: var(--crimson); color: var(--paper); border-color: var(--ink); box-shadow: var(--shadow-sm); }
+    .btn-primary:hover { background: var(--maroon); }
+    .btn-secondary { background: var(--ink); color: var(--paper); }
+    .btn-outline { background: var(--paper-raised); border-color: var(--ink); color: var(--ink); box-shadow: var(--shadow-sm); }
+    .btn-ghost { background: transparent; border-color: var(--line); color: var(--ink); }
+    .btn:disabled { cursor: not-allowed; background: var(--line); color: var(--ink-muted); border-color: transparent; box-shadow: none; }
+
+    .grid { display: grid; gap: 10px; }
+    .g-2 { grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+    .g-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+    .card {
+      background: var(--paper-raised); border: 1.5px solid var(--ink);
+      border-radius: var(--r-card); padding: 12px 14px; box-shadow: var(--shadow);
+    }
+    .swatch { border: 1.5px solid var(--ink); border-radius: var(--r-sharp); overflow: hidden; background: var(--paper-raised); }
+    .swatch-fill { height: 32px; border-bottom: 1px solid var(--line); }
+    .swatch-meta { padding: 6px 8px; font-family: var(--font-mono); font-size: 0.7rem; line-height: 1.35; }
+
+    .stamp {
+      display: inline-flex; align-items: center; gap: 5px;
+      font-family: var(--font-mono); font-size: 0.7rem; font-weight: 700;
+      letter-spacing: 0.06em; text-transform: uppercase; padding: 3px 9px;
+      border-radius: var(--r-sharp); border: 1.5px solid currentColor;
+      transform: rotate(-1.4deg);
+    }
+    .s-found { color: var(--crimson); background: var(--blossom); }
+    .s-clean { color: var(--green); }
+    .s-run { color: var(--gold); }
+    .s-err { color: var(--maroon); }
+    .s-timeout { color: var(--ink-muted); border-style: dashed; }
+
+    .tool-card {
+      background: var(--paper-raised); border: 1.5px solid var(--ink);
+      border-left-width: 5px; border-radius: var(--r-card); padding: 10px 12px;
+    }
+    .t-found { border-left-color: var(--crimson); }
+    .t-clean { border-left-color: var(--green); }
+    .t-run { border-left-color: var(--gold); }
+    .t-err { border-left-color: var(--maroon); }
+    .t-timeout { border-left-color: var(--ink-muted); border-left-style: dashed; }
+    .tool-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 5px; }
+
+    input[type="text"], input[type="password"] {
+      width: 100%; padding: 7px 10px; border-radius: 6px;
+      border: 1.5px solid var(--ink); background: var(--paper); color: var(--ink);
+      font-family: var(--font-mono); font-size: 0.82rem;
+    }
+    .input-err { border-color: var(--crimson) !important; }
+    .tabs { display: inline-flex; gap: 4px; padding: 3px; border: 1.5px solid var(--ink); border-radius: var(--r-card); background: var(--paper); }
+    .tab {
+      padding: 6px 12px; border-radius: 6px; border: none; background: transparent;
+      color: var(--ink-muted); font-family: var(--font-mono); font-size: 0.78rem; font-weight: 700; cursor: pointer;
+    }
+    .tab.active { background: var(--ink); color: var(--paper); }
+    .hash-pill {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 5px 12px; border-radius: var(--r-pill); border: 1.5px solid var(--ink);
+      background: var(--paper); color: var(--ink); font-family: var(--font-mono); font-size: 0.76rem; cursor: pointer;
+    }
+    .hash-pill strong { color: var(--crimson); }
+    .toast {
+      display: flex; align-items: center; gap: 10px; padding: 8px 12px;
+      border-radius: var(--r-card); border: 1.5px solid var(--ink);
+      background: var(--paper-raised); box-shadow: var(--shadow-sm); font-size: 0.82rem;
+    }
+    .skeleton {
+      height: 12px; border-radius: var(--r-sharp);
+      background: linear-gradient(90deg, var(--line) 25%, var(--paper) 50%, var(--line) 75%);
+      background-size: 200% 100%; animation: shimmer 1.4s infinite;
+    }
+    @keyframes shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .spin { animation: spin 1.6s linear infinite; }
+    .empty {
+      text-align: center; padding: 16px 16px; border: 1.5px dashed var(--ink-muted);
+      border-radius: var(--r-card); background: var(--paper);
+    }
+    .modal-preview {
+      border: 2px solid var(--ink); border-radius: var(--r-card);
+      background: var(--paper-raised); padding: 14px 16px; box-shadow: 6px 6px 0 var(--ink);
+    }
+    @media (prefers-reduced-motion: reduce) { .spin, .skeleton { animation: none; } }
+    .no-anim, .no-anim *, .no-anim *::before, .no-anim *::after {
+      animation: none !important;
+      transition: none !important;
+    }
+  </style>
+  <script>
+    (function () {
+      const p = new URLSearchParams(location.search);
+      if (p.get("dark") === "1") document.documentElement.classList.add("dark");
+      if (p.get("controls") === "0" || p.get("dark") === "1") document.documentElement.classList.add("no-anim");
+    })();
+  </script>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <div class="logo-slot" style="width:34px; height:34px; font-size:9px;" aria-label="Logo placeholder">LOGO</div>
+        <div>
+          <h1>TARTARUS Component Library</h1>
+          <div class="muted">1:1 with <code>frontend/src/styles/tokens.css</code> &amp; <code>buttons.css</code> · Light &amp; Dark verified</div>
+        </div>
+      </div>
+      <div style="display:flex; gap:10px; align-items:center;">
+        <a class="btn btn-outline" href="app.html" style="text-decoration:none;">Open Prototype</a>
+        <button class="btn btn-secondary" id="themeBtn" type="button" onclick="toggleTheme()">Dark Mode</button>
+      </div>
+    </header>
+
+    <h2>1. Native Tokens (<code>tokens.css</code>)</h2>
+    <div class="grid g-5" id="swatches"></div>
+
+    <h2>2. Buttons (<code>buttons.css</code>) &amp; High-Contrast Hash Pill</h2>
+    <div class="card" style="display:flex; flex-wrap:wrap; gap:12px; align-items:center;">
+      <button class="btn btn-primary" type="button">Analyze Image</button>
+      <button class="btn btn-secondary" type="button">Load Sample CTF</button>
+      <button class="btn btn-outline" type="button">Download Artifact</button>
+      <button class="btn btn-ghost" type="button">Cancel</button>
+      <button class="btn" type="button" disabled>Disabled (Solid)</button>
+      <button class="hash-pill" type="button"><span>sha256: 4c91f2…8a0e</span><strong>Copy</strong></button>
+    </div>
+
+    <h2>3. Hanko Stamp Badges &amp; Logo Placeholder Slots</h2>
+    <div class="grid g-2">
+      <div class="card" style="display:flex; flex-wrap:wrap; gap:12px; align-items:center;">
+        <span class="stamp s-found">● Flag Found</span>
+        <span class="stamp s-clean">✓ Clean</span>
+        <span class="stamp s-run">◌ Running</span>
+        <span class="stamp s-err">✕ Error</span>
+        <span class="stamp s-timeout">◷ Timeout</span>
+      </div>
+      <div class="card" style="display:flex; flex-wrap:wrap; gap:16px; align-items:flex-end;">
+        <div style="text-align:center;"><div class="logo-slot" style="width:56px;height:56px;font-size:11px;margin:0 auto 4px;">LOGO</div><span class="mono muted" style="font-size:0.7rem;">56px Error</span></div>
+        <div style="text-align:center;"><div class="logo-slot" style="width:48px;height:48px;font-size:10px;margin:0 auto 4px;">LOGO</div><span class="mono muted" style="font-size:0.7rem;">48px Hero</span></div>
+        <div style="text-align:center;"><div class="logo-slot" style="width:32px;height:32px;font-size:8px;margin:0 auto 4px;">LOGO</div><span class="mono muted" style="font-size:0.7rem;">32px Nav</span></div>
+        <div style="text-align:center;"><div class="logo-slot" style="width:28px;height:28px;font-size:7px;margin:0 auto 4px;">LOGO</div><span class="mono muted" style="font-size:0.7rem;">28px Mob</span></div>
+        <div style="text-align:center;"><div class="logo-slot" style="width:24px;height:24px;font-size:6px;margin:0 auto 4px;">LOGO</div><span class="mono muted" style="font-size:0.7rem;">24px Foot</span></div>
+      </div>
+    </div>
+
+    <h2>4. Analyzer Tool-Card States (All 5)</h2>
+    <div class="grid g-5">
+      <div class="tool-card t-found"><div class="tool-top"><strong class="mono">zsteg</strong><span class="stamp s-found">● Found</span></div><div class="muted"><code>TARTARUS{lsb_...}</code></div></div>
+      <div class="tool-card t-run"><div class="tool-top"><strong class="mono">binwalk</strong><span class="stamp s-run">◌ Running</span></div><div class="muted">Scanning signatures · 0.7s</div></div>
+      <div class="tool-card t-clean"><div class="tool-top"><strong class="mono">pngcheck</strong><span class="stamp s-clean">✓ Clean</span></div><div class="muted">All CRCs valid · 24 ms</div></div>
+      <div class="tool-card t-err"><div class="tool-top"><strong class="mono">steghide</strong><span class="stamp s-err">✕ Error</span></div><div class="muted">Unsupported PNG container</div></div>
+      <div class="tool-card t-timeout"><div class="tool-top"><strong class="mono">deep-carve</strong><span class="stamp s-timeout">◷ Timeout</span></div><div class="muted">10s budget · partial saved</div></div>
+    </div>
+
+    <h2>5. Inputs, Passphrase Mask, Tabs, Ring &amp; Skeleton</h2>
+    <div class="grid g-2">
+      <div class="card" style="display:grid; gap:12px;">
+        <div>
+          <label class="mono muted" style="display:block; margin-bottom:4px; font-size:0.74rem;">OPTIONAL PASSPHRASE</label>
+          <div style="display:flex; gap:8px;">
+            <input type="password" placeholder="sakura_ctf_2026" id="pwDemo" />
+            <button class="btn btn-outline" type="button" onclick="const i=document.getElementById('pwDemo'); i.type=i.type==='password'?'text':'password'; this.textContent=i.type==='password'?'Show':'Hide';">Show</button>
+          </div>
+        </div>
+        <div>
+          <label class="mono muted" style="display:block; margin-bottom:4px; font-size:0.74rem;">ERROR STATE (20 MB LIMIT)</label>
+          <input type="text" class="input-err" value="raw_memory_dump.bmp (28.4 MB)" readonly />
+          <div style="color:var(--crimson); font-size:0.8rem; margin-top:4px;">File exceeds 20 MB maximum upload limit.</div>
+        </div>
+      </div>
+      <div class="card" style="display:flex; flex-direction:column; gap:14px; justify-content:center;">
+        <div class="tabs" role="tablist" aria-label="Sample tabs">
+          <button class="tab active" type="button">Analyzers (8)</button>
+          <button class="tab" type="button">Bit Planes (32)</button>
+          <button class="tab" type="button">Hex &amp; ASCII</button>
+          <button class="tab" type="button">Downloads</button>
+        </div>
+        <div style="display:flex; align-items:center; gap:14px;">
+          <svg class="spin" width="38" height="38" viewBox="0 0 40 40" aria-hidden="true">
+            <circle cx="20" cy="20" r="16" fill="none" stroke="var(--line)" stroke-width="4" />
+            <path d="M20 4 A16 16 0 0 1 36 20" fill="none" stroke="var(--crimson)" stroke-width="4" stroke-linecap="round" />
+          </svg>
+          <div style="flex:1; display:grid; gap:7px;">
+            <div class="skeleton" style="width:74%;"></div>
+            <div class="skeleton" style="width:50%;"></div>
+          </div>
+        </div>
+        <div class="toast"><strong>✓</strong><span>Flag copied: <code>TARTARUS{lsb_pixels_hide_the_truth_26}</code></span></div>
+      </div>
+    </div>
+
+    <h2>6. Forensic Modal &amp; Empty State</h2>
+    <div class="grid g-2">
+      <div class="modal-preview" role="dialog" aria-label="Modal preview">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+          <strong>Red Channel — Bit 0 (LSB)</strong>
+          <button class="btn btn-outline" style="padding:4px 10px; font-size:0.78rem;" type="button">Invert</button>
+        </div>
+        <div class="muted" style="margin-bottom:12px;">Click any of the 32 real canvas bit planes on Results to open this magnifier modal. Press <code>Esc</code> to close.</div>
+        <button class="btn btn-primary" type="button">Close Inspector</button>
+      </div>
+      <div class="empty">
+        <strong style="display:block; margin-bottom:6px; font-family:var(--font-display); font-size:1.15rem;">No Scans in History</strong>
+        <div class="muted" style="margin-bottom:14px;">Uploads auto-delete after 24 hours. Drop a CTF image or run a sample challenge to begin.</div>
+        <button class="btn btn-primary" type="button">Launch Sample CTF Scan</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const TOKENS = [
+      ["--paper", "Canvas / CTA ink"],
+      ["--paper-raised", "Cards / Modals"],
+      ["--ink", "Primary text"],
+      ["--ink-muted", "Muted copy"],
+      ["--line", "Dividers / Disabled"],
+      ["--crimson", "Primary accent"],
+      ["--maroon", "Hover / Error"],
+      ["--blossom", "Soft highlight"],
+      ["--gold", "Running / TTL"],
+      ["--green", "Ready / Clean"],
+    ];
+    function renderSwatches() {
+      const cs = getComputedStyle(document.documentElement);
+      document.getElementById("swatches").innerHTML = TOKENS.map(([name, role]) => {
+        const val = cs.getPropertyValue(name).trim();
+        return `<div class="swatch">
+          <div class="swatch-fill" style="background:var(${name});"></div>
+          <div class="swatch-meta"><strong>${name}</strong><div>${val}</div><div class="muted">${role}</div></div>
+        </div>`;
+      }).join("");
+    }
+    function toggleTheme() {
+      const isDark = document.documentElement.classList.toggle("dark");
+      document.getElementById("themeBtn").textContent = isDark ? "Light Mode" : "Dark Mode";
+      renderSwatches();
+    }
+    if (new URLSearchParams(location.search).get("dark") === "1") {
+      document.documentElement.classList.add("dark");
+      document.getElementById("themeBtn").textContent = "Light Mode";
+    }
+    renderSwatches();
+  </script>
+</body>
+</html>
