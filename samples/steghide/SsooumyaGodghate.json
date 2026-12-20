@@ -1,0 +1,6 @@
+{
+  "technique": "steghide",
+  "tool": "steghide",
+  "password": "HarleyQuinn123",
+  "flag": "TARTARUS{laugh_at_pain_like_joker}"
+}
