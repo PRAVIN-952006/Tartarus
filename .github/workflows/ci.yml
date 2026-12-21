@@ -36,6 +36,13 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked
 
+      - name: Forbid shell=True in backend
+        run: |
+          if grep -rn --include="*.py" --exclude-dir=".venv" "shell=True" .; then
+            echo "ERROR: shell=True is not allowed in backend/"
+            exit 1
+          fi
+
       - name: Lint with ruff
         run: uv run --locked ruff check .
 

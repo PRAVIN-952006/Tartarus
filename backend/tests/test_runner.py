@@ -1,0 +1,102 @@
+"""Unit tests for the hardened subprocess runner."""
+
+from __future__ import annotations
+
+import logging
+import os
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from app.utils.runner import run_tool
+
+
+def _is_pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def test_success_and_temp_dir_cleanup() -> None:
+    result = run_tool([sys.executable, "-c", "import os; print(os.getcwd())"])
+
+    assert result.returncode == 0
+    assert result.timed_out is False
+    assert result.truncated is False
+    assert result.stderr == ""
+
+    workdir = result.stdout.strip()
+    assert Path(workdir).name.startswith("tartarus-tool-")
+    assert not Path(workdir).exists()
+
+
+def test_timeout_kills_child_processes(tmp_path: Path) -> None:
+    pid_file = tmp_path / "child.pid"
+    script = (
+        "import subprocess, sys, time; "
+        f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+        f"open({str(pid_file)!r}, 'w').write(str(p.pid)); "
+        "time.sleep(30)"
+    )
+
+    result = run_tool([sys.executable, "-c", script], timeout=0.5)
+
+    assert result.timed_out is True
+    assert pid_file.exists()
+
+    child_pid = int(pid_file.read_text().strip())
+    deadline = time.monotonic() + 2.0
+    while _is_pid_alive(child_pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    assert not _is_pid_alive(child_pid)
+
+
+def test_huge_output_is_capped_and_marked_truncated() -> None:
+    max_bytes = 1024
+    script = "import sys; sys.stdout.write('A' * 50000); sys.stderr.write('B' * 50000)"
+
+    result = run_tool([sys.executable, "-c", script], max_output_bytes=max_bytes)
+
+    assert result.returncode == 0
+    assert result.timed_out is False
+    assert result.truncated is True
+    assert len(result.stdout.encode("utf-8")) <= max_bytes
+    assert len(result.stderr.encode("utf-8")) <= max_bytes
+
+
+def test_nonzero_exit_code() -> None:
+    script = "import sys; print('out'); print('err', file=sys.stderr); sys.exit(7)"
+
+    result = run_tool([sys.executable, "-c", script])
+
+    assert result.returncode == 7
+    assert result.timed_out is False
+    assert result.truncated is False
+    assert result.stdout.strip() == "out"
+    assert result.stderr.strip() == "err"
+
+
+def test_missing_binary() -> None:
+    with pytest.raises(FileNotFoundError):
+        run_tool(["definitely-not-a-real-tartarus-binary-xyz"])
+
+
+def test_rejects_string_argv() -> None:
+    with pytest.raises(ValueError):
+        run_tool("echo hello")  # type: ignore[arg-type]
+
+
+def test_password_not_logged(caplog: pytest.LogCaptureFixture) -> None:
+    secret = "super-secret-passphrase-12345"
+    with caplog.at_level(logging.DEBUG, logger="app.utils.runner"):
+        result = run_tool([sys.executable, "-c", "print('ok')", "--password", secret])
+
+    assert result.returncode == 0
+    assert secret not in caplog.text
