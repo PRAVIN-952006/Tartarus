@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import os
 import signal
 import subprocess
 import tempfile
 import threading
+import time
 from dataclasses import dataclass
 from typing import BinaryIO
 
@@ -18,6 +18,7 @@ DEFAULT_TIMEOUT = 30.0
 DEFAULT_MAX_OUTPUT_BYTES = 1_048_576  # 1 MiB
 _CHUNK_SIZE = 65_536
 _KILL_GRACE_SECONDS = 0.5
+_POLL_INTERVAL_SECONDS = 0.05
 
 
 @dataclass(frozen=True)
@@ -56,22 +57,39 @@ def _read_capped(stream: BinaryIO, max_bytes: int) -> tuple[bytes, bool]:
     return b"".join(chunks), truncated
 
 
-def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
-    """Terminate the entire process group, escalating to SIGKILL if needed."""
+def _group_alive(pgid: int) -> bool:
+    """Return True if any process in the given process group is still alive."""
     try:
-        pgid = os.getpgid(proc.pid)
-        os.killpg(pgid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
+        os.killpg(pgid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
 
+
+def _kill_process_group(pgid: int, proc: subprocess.Popen[bytes]) -> None:
+    """Terminate the entire process group, escalating to SIGKILL if any member remains."""
     try:
-        proc.wait(timeout=_KILL_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+    grace_deadline = time.monotonic() + _KILL_GRACE_SECONDS
+    while time.monotonic() < grace_deadline:
+        if proc.poll() is not None and not _group_alive(pgid):
+            return
+        time.sleep(_POLL_INTERVAL_SECONDS)
+
+    if proc.poll() is None or _group_alive(pgid):
         try:
             os.killpg(pgid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
-        proc.wait()
+
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=_KILL_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def run_tool(
@@ -93,13 +111,9 @@ def run_tool(
         raise ValueError("max_output_bytes must be non-negative")
 
     tool_name = os.path.basename(argv[0])
-    dir_ctx: contextlib.AbstractContextManager[str]
-    if cwd is None:
-        dir_ctx = tempfile.TemporaryDirectory(prefix="tartarus-tool-")
-    else:
-        dir_ctx = contextlib.nullcontext(os.fspath(cwd))
+    parent_dir = os.fspath(cwd) if cwd is not None else None
 
-    with dir_ctx as workdir:
+    with tempfile.TemporaryDirectory(prefix="tartarus-tool-", dir=parent_dir) as workdir:
         logger.debug("Running tool %s", tool_name)
         proc = subprocess.Popen(
             argv,
@@ -109,6 +123,7 @@ def run_tool(
             shell=False,
             start_new_session=True,
         )
+        pgid = proc.pid
 
         assert proc.stdout is not None
         assert proc.stderr is not None
@@ -127,18 +142,31 @@ def run_tool(
         t_out.start()
         t_err.start()
 
+        deadline = time.monotonic() + timeout
         timed_out = False
         try:
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            _kill_process_group(proc)
+            _kill_process_group(pgid, proc)
             logger.warning("Tool %s timed out after %.2fs", tool_name, timeout)
 
-        t_out.join()
-        t_err.join()
-        proc.stdout.close()
-        proc.stderr.close()
+        for thread in (t_out, t_err):
+            remaining = max(0.0, deadline - time.monotonic())
+            thread.join(timeout=remaining)
+
+        if t_out.is_alive() or t_err.is_alive():
+            if not timed_out:
+                timed_out = True
+                logger.warning("Tool %s timed out waiting for pipes after %.2fs", tool_name, timeout)
+            _kill_process_group(pgid, proc)
+            for thread in (t_out, t_err):
+                thread.join(timeout=_KILL_GRACE_SECONDS)
+
+        if not t_out.is_alive():
+            proc.stdout.close()
+        if not t_err.is_alive():
+            proc.stderr.close()
 
     stdout_bytes, out_trunc = out_box[0]
     stderr_bytes, err_trunc = err_box[0]

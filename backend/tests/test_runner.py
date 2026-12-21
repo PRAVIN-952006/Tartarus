@@ -36,6 +36,17 @@ def test_success_and_temp_dir_cleanup() -> None:
     assert not Path(workdir).exists()
 
 
+def test_explicit_cwd_uses_temp_subdir_and_cleans_up(tmp_path: Path) -> None:
+    result = run_tool([sys.executable, "-c", "import os; print(os.getcwd())"], cwd=tmp_path)
+
+    assert result.returncode == 0
+    workdir = Path(result.stdout.strip())
+    assert workdir.parent == tmp_path
+    assert workdir.name.startswith("tartarus-tool-")
+    assert not workdir.exists()
+    assert tmp_path.exists()
+
+
 def test_timeout_kills_child_processes(tmp_path: Path) -> None:
     pid_file = tmp_path / "child.pid"
     script = (
@@ -48,6 +59,54 @@ def test_timeout_kills_child_processes(tmp_path: Path) -> None:
     result = run_tool([sys.executable, "-c", script], timeout=0.5)
 
     assert result.timed_out is True
+    assert pid_file.exists()
+
+    child_pid = int(pid_file.read_text().strip())
+    deadline = time.monotonic() + 2.0
+    while _is_pid_alive(child_pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    assert not _is_pid_alive(child_pid)
+
+
+def test_sigterm_resistant_child_is_sigkilled(tmp_path: Path) -> None:
+    pid_file = tmp_path / "stubborn.pid"
+    child_code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"
+    parent_code = (
+        "import signal, subprocess, sys, time; "
+        f"p = subprocess.Popen([sys.executable, '-c', {child_code!r}]); "
+        f"open({str(pid_file)!r}, 'w').write(str(p.pid)); "
+        "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); "
+        "time.sleep(30)"
+    )
+
+    result = run_tool([sys.executable, "-c", parent_code], timeout=0.4)
+
+    assert result.timed_out is True
+    assert pid_file.exists()
+
+    child_pid = int(pid_file.read_text().strip())
+    deadline = time.monotonic() + 2.0
+    while _is_pid_alive(child_pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    assert not _is_pid_alive(child_pid)
+
+
+def test_early_parent_exit_with_open_pipe_does_not_hang(tmp_path: Path) -> None:
+    pid_file = tmp_path / "orphan.pid"
+    parent_code = (
+        "import subprocess, sys; "
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+        f"open({str(pid_file)!r}, 'w').write(str(p.pid))"
+    )
+
+    start = time.monotonic()
+    result = run_tool([sys.executable, "-c", parent_code], timeout=0.5)
+    elapsed = time.monotonic() - start
+
+    assert result.timed_out is True
+    assert elapsed < 3.0
     assert pid_file.exists()
 
     child_pid = int(pid_file.read_text().strip())

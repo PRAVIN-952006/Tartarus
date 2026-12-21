@@ -38,10 +38,23 @@ jobs:
 
       - name: Forbid shell=True in backend
         run: |
-          if grep -rn --include="*.py" --exclude-dir=".venv" "shell=True" .; then
-            echo "ERROR: shell=True is not allowed in backend/"
-            exit 1
-          fi
+          uv run --locked python -c '
+          import ast, pathlib, sys
+          bad = []
+          for p in pathlib.Path(".").rglob("*.py"):
+              if ".venv" in p.parts:
+                  continue
+              tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.Call):
+                      for kw in node.keywords:
+                          if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                              bad.append(f"{p}:{node.lineno}")
+          if bad:
+              print("ERROR: shell=True is not allowed in backend/:")
+              print("\n".join(bad))
+              sys.exit(1)
+          '
 
       - name: Lint with ruff
         run: uv run --locked ruff check .
