@@ -82,6 +82,10 @@ def validate_analyzer_class(cls: type[BaseAnalyzer]) -> None:
                 f"{cls.__name__}: invalid MIME pattern {raw_mime!r} in supported_mimes"
             )
 
+    for flag in ("needs_password", "deep_only"):
+        if not isinstance(getattr(cls, flag, None), bool):
+            raise TypeError(f"{cls.__name__}: {flag} must be a bool")
+
     timeout = getattr(cls, "timeout", None)
     if (
         isinstance(timeout, bool)

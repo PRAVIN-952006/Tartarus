@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -82,7 +82,12 @@ class AnalyzerResult(BaseModel):
             if not path:
                 raise ValueError("files must not contain blank paths")
             posix = PurePosixPath(path.replace("\\", "/"))
-            if posix.is_absolute() or ".." in posix.parts:
+            if (
+                PureWindowsPath(path).drive
+                or posix.is_absolute()
+                or not posix.parts
+                or ".." in posix.parts
+            ):
                 raise ValueError(
                     "files must be relative paths inside the submission result_dir"
                 )

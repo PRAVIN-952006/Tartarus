@@ -129,6 +129,9 @@ def test_analyzer_result_validation_and_tool_result_bridge() -> None:
         {"status": "found", "summary": "ok", "files": [""]},
         {"status": "found", "summary": "ok", "files": ["../escape.png"]},
         {"status": "found", "summary": "ok", "files": ["/etc/passwd"]},
+        {"status": "found", "summary": "ok", "files": ["."]},
+        {"status": "found", "summary": "ok", "files": ["./"]},
+        {"status": "found", "summary": "ok", "files": ["C:/windows/system32"]},
         {"status": "found", "summary": "ok", "extra_field": 1},
     ],
 )
@@ -250,6 +253,24 @@ def test_registry_rejects_invalid_and_duplicate_analyzers() -> None:
         def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
             return AnalyzerResult(status="nothing", summary="ok")
 
+    class _StringNeedsPassword(BaseAnalyzer):
+        name = "str_needs_pw"
+        label = "Str Needs Password"
+        supported_mimes = frozenset({"image/png"})
+        needs_password = "false"  # type: ignore[assignment]
+
+        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+            return AnalyzerResult(status="nothing", summary="ok")
+
+    class _StringDeepOnly(BaseAnalyzer):
+        name = "str_deep_only"
+        label = "Str Deep Only"
+        supported_mimes = frozenset({"image/png"})
+        deep_only = "no"  # type: ignore[assignment]
+
+        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+            return AnalyzerResult(status="nothing", summary="ok")
+
     class _AbstractIncomplete(BaseAnalyzer):
         name = "incomplete"
         label = "Incomplete"
@@ -276,8 +297,9 @@ def test_registry_rejects_invalid_and_duplicate_analyzers() -> None:
         with pytest.raises(ValueError):
             registry.register(bad_cls)
 
-    with pytest.raises(TypeError):
-        registry.register(_AbstractIncomplete)
+    for bad_type_cls in (_AbstractIncomplete, _StringNeedsPassword, _StringDeepOnly):
+        with pytest.raises(TypeError):
+            registry.register(bad_type_cls)
 
     registry.register(_PngOnlyAnalyzer)
     # Re-registering the exact same class is idempotent.
