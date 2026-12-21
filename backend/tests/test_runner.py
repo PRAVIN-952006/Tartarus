@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import logging
 import os
+import signal
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -115,6 +117,37 @@ def test_early_parent_exit_with_open_pipe_does_not_hang(tmp_path: Path) -> None:
         time.sleep(0.05)
 
     assert not _is_pid_alive(child_pid)
+
+
+def test_detached_child_preserves_partial_output_and_no_leaked_threads(tmp_path: Path) -> None:
+    pid_file = tmp_path / "detached.pid"
+    parent_code = (
+        "import subprocess, sys; "
+        "p = subprocess.Popen("
+        "[sys.executable, '-c', 'import time; time.sleep(30)'], "
+        "start_new_session=True, "
+        "); "
+        f"open({str(pid_file)!r}, 'w').write(str(p.pid)); "
+        "print('ready', flush=True)"
+    )
+
+    threads_before = threading.active_count()
+    start = time.monotonic()
+    result = run_tool([sys.executable, "-c", parent_code], timeout=0.5)
+    elapsed = time.monotonic() - start
+
+    try:
+        assert result.timed_out is True
+        assert elapsed < 3.0
+        assert "ready" in result.stdout
+        assert threading.active_count() == threads_before
+    finally:
+        if pid_file.exists():
+            detached_pid = int(pid_file.read_text().strip())
+            try:
+                os.kill(detached_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 def test_huge_output_is_capped_and_marked_truncated() -> None:

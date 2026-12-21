@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import logging
 import os
+import selectors
 import signal
 import subprocess
 import tempfile
-import threading
 import time
-from dataclasses import dataclass
-from typing import BinaryIO
+from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
 
@@ -32,29 +31,31 @@ class RunResult:
     timed_out: bool
 
 
-def _read_capped(stream: BinaryIO, max_bytes: int) -> tuple[bytes, bool]:
-    """Read a stream completely so the child never blocks, keeping up to max_bytes."""
-    chunks: list[bytes] = []
-    kept = 0
-    truncated = False
+@dataclass
+class _PipeBuffer:
+    """Bounded in-memory buffer for a single non-blocking child pipe."""
 
-    while True:
-        chunk = stream.read(_CHUNK_SIZE)
-        if not chunk:
-            break
-        remaining = max_bytes - kept
+    fd: int
+    max_bytes: int
+    chunks: list[bytes] = field(default_factory=list)
+    kept: int = 0
+    truncated: bool = False
+
+    def append(self, chunk: bytes) -> None:
+        remaining = self.max_bytes - self.kept
         if remaining > 0:
             if len(chunk) > remaining:
-                chunks.append(chunk[:remaining])
-                kept += remaining
-                truncated = True
+                self.chunks.append(chunk[:remaining])
+                self.kept += remaining
+                self.truncated = True
             else:
-                chunks.append(chunk)
-                kept += len(chunk)
+                self.chunks.append(chunk)
+                self.kept += len(chunk)
         else:
-            truncated = True
+            self.truncated = True
 
-    return b"".join(chunks), truncated
+    def decode(self) -> str:
+        return b"".join(self.chunks).decode("utf-8", errors="replace")
 
 
 def _group_alive(pgid: int) -> bool:
@@ -128,61 +129,67 @@ def run_tool(
         assert proc.stdout is not None
         assert proc.stderr is not None
 
-        out_box: list[tuple[bytes, bool]] = [(b"", False)]
-        err_box: list[tuple[bytes, bool]] = [(b"", False)]
+        out_buf = _PipeBuffer(fd=proc.stdout.fileno(), max_bytes=max_output_bytes)
+        err_buf = _PipeBuffer(fd=proc.stderr.fileno(), max_bytes=max_output_bytes)
 
-        def _capture_stdout() -> None:
-            out_box[0] = _read_capped(proc.stdout, max_output_bytes)  # type: ignore[arg-type]
+        os.set_blocking(out_buf.fd, False)
+        os.set_blocking(err_buf.fd, False)
 
-        def _capture_stderr() -> None:
-            err_box[0] = _read_capped(proc.stderr, max_output_bytes)  # type: ignore[arg-type]
-
-        t_out = threading.Thread(target=_capture_stdout, daemon=True)
-        t_err = threading.Thread(target=_capture_stderr, daemon=True)
-        t_out.start()
-        t_err.start()
+        selector = selectors.DefaultSelector()
+        selector.register(out_buf.fd, selectors.EVENT_READ, data=out_buf)
+        selector.register(err_buf.fd, selectors.EVENT_READ, data=err_buf)
 
         deadline = time.monotonic() + timeout
+        cleanup_deadline: float | None = None
         timed_out = False
+
         try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_process_group(pgid, proc)
-            logger.warning("Tool %s timed out after %.2fs", tool_name, timeout)
+            while selector.get_map() or proc.poll() is None:
+                now = time.monotonic()
+                if not timed_out and now >= deadline:
+                    timed_out = True
+                    _kill_process_group(pgid, proc)
+                    logger.warning("Tool %s timed out after %.2fs", tool_name, timeout)
+                    cleanup_deadline = time.monotonic() + _KILL_GRACE_SECONDS
+                elif cleanup_deadline is not None and now >= cleanup_deadline:
+                    break
 
-        for thread in (t_out, t_err):
-            remaining = max(0.0, deadline - time.monotonic())
-            thread.join(timeout=remaining)
+                active_deadline = cleanup_deadline if cleanup_deadline is not None else deadline
+                wait_for = max(0.0, min(active_deadline - time.monotonic(), _POLL_INTERVAL_SECONDS))
 
-        if t_out.is_alive() or t_err.is_alive():
-            if not timed_out:
-                timed_out = True
-                logger.warning("Tool %s timed out waiting for pipes after %.2fs", tool_name, timeout)
-            _kill_process_group(pgid, proc)
-            for thread in (t_out, t_err):
-                thread.join(timeout=_KILL_GRACE_SECONDS)
+                events = selector.select(timeout=wait_for)
+                for key, _ in events:
+                    buf: _PipeBuffer = key.data
+                    try:
+                        chunk = os.read(buf.fd, _CHUNK_SIZE)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        selector.unregister(key.fileobj)
+                        continue
 
-        if not t_out.is_alive():
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                    else:
+                        buf.append(chunk)
+        finally:
+            selector.close()
             proc.stdout.close()
-        if not t_err.is_alive():
             proc.stderr.close()
 
-    stdout_bytes, out_trunc = out_box[0]
-    stderr_bytes, err_trunc = err_box[0]
-
+    truncated = out_buf.truncated or err_buf.truncated
     logger.debug(
         "Tool %s finished (returncode=%s, timed_out=%s, truncated=%s)",
         tool_name,
         proc.returncode,
         timed_out,
-        out_trunc or err_trunc,
+        truncated,
     )
 
     return RunResult(
         returncode=proc.returncode,
-        stdout=stdout_bytes.decode("utf-8", errors="replace"),
-        stderr=stderr_bytes.decode("utf-8", errors="replace"),
-        truncated=out_trunc or err_trunc,
+        stdout=out_buf.decode(),
+        stderr=err_buf.decode(),
+        truncated=truncated,
         timed_out=timed_out,
     )
