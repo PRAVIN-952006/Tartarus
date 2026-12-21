@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -41,6 +42,19 @@ async def get_submission_status(
     results = await tools.list_for_submission(submission_id)
     finished_tools = len({result.tool for result in results})
     total_tools = max(submission.planned_analyzers, finished_tools)
+
+    expires_at = submission.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=UTC)
+    if submission.status == "expired" or expires_at <= datetime.now(UTC):
+        return SubmissionStatusResponse(
+            submission_id=submission.id,
+            status="expired",
+            progress=0,
+            completed_tools=finished_tools,
+            total_tools=total_tools,
+            results=results,
+        )
 
     if submission.status == "completed":
         return SubmissionStatusResponse(

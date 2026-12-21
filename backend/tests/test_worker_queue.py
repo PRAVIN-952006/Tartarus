@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from bson.errors import InvalidDocument
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -147,6 +148,7 @@ class _LeakyPasswordAnalyzer:
             status="found",
             summary=f"Used {ctx.password} to unlock",
             output=f"pw={ctx.password}",
+            files=["bitplanes/r_bit_0.png"],
             meta={"echo": ctx.password},
         )
 
@@ -218,6 +220,71 @@ def test_process_submission_redacts_decrypted_password(tmp_path: Path) -> None:
     assert "hunter2-secret" not in saved.output["text"]
     assert "hunter2-secret" not in str(saved.output["meta"])
     assert "[redacted]" in saved.summary
+    assert saved.files == ["bitplanes/r_bit_0.png"]
+
+
+def test_process_submission_preserves_file_paths_when_password_matches_filename(
+    tmp_path: Path,
+) -> None:
+    sub = _make_submission(tmp_path, encrypted_password="enc")
+    sub_repo = InMemorySubmissionRepo([sub])
+    tool_repo = InMemoryToolResultRepo()
+
+    asyncio.run(
+        process_submission(
+            sub.id,
+            sub_repo,
+            tool_repo,
+            context_factory=StubAnalyzerContext,
+            analyzers=[_LeakyPasswordAnalyzer()],
+            upload_dir=tmp_path,
+            results_root=tmp_path / "results",
+            runner=_in_process_runner,
+            password_decryptor=lambda _: "bit",
+        )
+    )
+
+    saved = tool_repo.results[0]
+    assert "[redacted]" in saved.summary
+    assert saved.files == ["bitplanes/r_bit_0.png"]
+
+
+def test_process_submission_isolates_bson_serialization_errors(tmp_path: Path) -> None:
+    sub = _make_submission(tmp_path)
+    sub_repo = InMemorySubmissionRepo([sub])
+
+    class _BsonCheckingToolRepo(InMemoryToolResultRepo):
+        async def add(self, result: ToolResult) -> ToolResult:
+            if result.output.get("meta", {}).get("$bad"):
+                raise InvalidDocument("key '$bad' must not start with '$'")
+            return await super().add(result)
+
+    tool_repo = _BsonCheckingToolRepo()
+
+    def _bad_meta_runner(analyzer: Any, ctx: Any, timeout: float) -> dict[str, Any]:
+        if analyzer.name == "bad_bson":
+            return {"status": "found", "summary": "ok", "meta": {"$bad": 1}}
+        return _in_process_runner(analyzer, ctx, timeout)
+
+    result_sub = asyncio.run(
+        process_submission(
+            sub.id,
+            sub_repo,
+            tool_repo,
+            context_factory=StubAnalyzerContext,
+            analyzers=[_FastOkAnalyzer(name="bad_bson"), _FastOkAnalyzer(name="good_after")],
+            upload_dir=tmp_path,
+            results_root=tmp_path / "results",
+            runner=_bad_meta_runner,
+        )
+    )
+
+    assert result_sub is not None
+    assert result_sub.status == "completed"
+    by_tool = {r.tool: r for r in tool_repo.results}
+    assert by_tool["bad_bson"].status == "error"
+    assert "serialize" in by_tool["bad_bson"].summary.lower()
+    assert by_tool["good_after"].status == "ok"
 
 
 def test_process_submission_enforces_global_time_limit(tmp_path: Path) -> None:
@@ -357,3 +424,10 @@ def test_get_submission_status_api_states_and_progress(tmp_path: Path) -> None:
     assert r3.status_code == 200
     assert r3.json()["status"] == "done"
     assert r3.json()["progress"] == 100
+
+    # Past expires_at -> mapped to "expired" and 0% before TTL reaper deletes doc
+    sub.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    r4 = client.get("/api/submissions/sub-api")
+    assert r4.status_code == 200
+    assert r4.json()["status"] == "expired"
+    assert r4.json()["progress"] == 0

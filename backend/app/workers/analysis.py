@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from time import monotonic
 from typing import Any
 
+from bson.errors import InvalidDocument
 from pydantic import BaseModel
 
 from app.config import settings
@@ -250,20 +251,20 @@ def _to_tool_result(
     password: str | None,
 ) -> ToolResult:
     """Convert raw analyzer output into a validated, password-redacted ToolResult."""
-    safe_payload = _redact_secrets(payload, password)
-    raw_status = str(safe_payload.get("status", "error"))
+    raw_status = str(payload.get("status", "error"))
     analyzer_status = (
         raw_status if raw_status in _VALID_ANALYZER_STATUSES else "error"
     )
     tool_status = _STATUS_TO_TOOL_STATUS[analyzer_status]
 
-    summary = safe_payload.get("summary")
-    if not isinstance(summary, str) or not summary.strip():
+    raw_summary = _redact_secrets(payload.get("summary"), password)
+    if not isinstance(raw_summary, str) or not raw_summary.strip():
         summary = "Analyzer completed." if tool_status == "ok" else "Analyzer failed."
-    summary = summary.strip()[:500]
+    else:
+        summary = raw_summary.strip()[:500]
 
-    text_output = safe_payload.get("output", "")
-    meta = safe_payload.get("meta", {})
+    text_output = _redact_secrets(payload.get("output", ""), password)
+    meta = _redact_secrets(payload.get("meta", {}), password)
 
     return ToolResult(
         submission_id=submission_id,
@@ -275,7 +276,7 @@ def _to_tool_result(
             "text": text_output if isinstance(text_output, str) else "",
             "meta": meta if isinstance(meta, dict) else {},
         },
-        files=_sanitize_files(safe_payload.get("files", [])),
+        files=_sanitize_files(payload.get("files", [])),
         duration_ms=max(0, duration_ms),
     )
 
@@ -445,7 +446,25 @@ async def process_submission(
                 duration_ms=duration_ms,
                 password=password,
             )
-            await tools.add(tool_result)
+            try:
+                await tools.add(tool_result)
+            except (InvalidDocument, OverflowError, UnicodeEncodeError) as exc:
+                logger.error(
+                    "Could not serialize result for %s on submission %s (%s)",
+                    analyzer.name,
+                    submission.id,
+                    type(exc).__name__,
+                )
+                fallback = ToolResult(
+                    submission_id=submission.id,
+                    tool=analyzer.name,
+                    status="error",
+                    summary="Could not serialize analyzer result.",
+                    output={"analyzer_status": "error", "text": "", "meta": {}},
+                    files=[],
+                    duration_ms=max(0, duration_ms),
+                )
+                await tools.add(fallback)
 
         await submissions.set_status(submission.id, "completed")
     except Exception:
