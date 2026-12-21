@@ -12,7 +12,14 @@ class Settings(BaseSettings):
     )
     mongodb_database: str = "tartarus"
     upload_dir: str = "uploads"
+    results_dir: str | None = None
     max_upload_size: int = Field(default=20 * 1024 * 1024, gt=0)
+    redis_url: str = Field(
+        default="redis://localhost:6379/0",
+        validation_alias=AliasChoices("REDIS_URL", "redis_url"),
+    )
+    job_timeout_seconds: int = Field(default=300, gt=0)
+    default_tool_timeout_seconds: float = Field(default=30.0, gt=0)
 
     upload_password_key: SecretStr | None = None
 

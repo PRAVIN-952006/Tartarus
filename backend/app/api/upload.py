@@ -1,15 +1,17 @@
 """Secure image upload endpoint."""
 
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from filelock import AsyncFileLock
 from pymongo.errors import PyMongoError
+from starlette.concurrency import run_in_threadpool
 
-from app.api.deps import get_submission_repository
+from app.api.deps import get_job_enqueuer, get_submission_repository
 from app.config import settings
 from app.db.repository import SubmissionRepository
 from app.models import Submission
@@ -30,6 +32,7 @@ logger = logging.getLogger(__name__)
 async def upload_image(
     file: Annotated[UploadFile, File()],
     repository: Annotated[SubmissionRepository, Depends(get_submission_repository)],
+    enqueue: Annotated[Callable[[str], Any], Depends(get_job_enqueuer)],
     password: Annotated[str | None, Form()] = None,
     deep: Annotated[bool, Form()] = False,
 ):
@@ -109,6 +112,26 @@ async def upload_image(
                 raise HTTPException(
                     status_code=503, detail="Unable to save submission"
                 ) from None
+
+            if existing.id == submission.id and existing.status == "queued":
+                try:
+                    await run_in_threadpool(enqueue, existing.id)
+                except Exception:
+                    logger.exception(
+                        "Failed to enqueue analysis job for submission %s",
+                        existing.id,
+                    )
+                    try:
+                        await repository.set_status(existing.id, "failed")
+                    except PyMongoError:
+                        logger.warning(
+                            "Could not mark submission %s as failed after enqueue error",
+                            existing.id,
+                        )
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Unable to queue analysis job",
+                    ) from None
 
             return {
                 "submission_id": existing.id,

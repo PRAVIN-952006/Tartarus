@@ -44,6 +44,7 @@ class Submission(BaseModel):
     options: dict[str, Any] = Field(default_factory=dict)
     options_hash: str = ""
     encrypted_password: str | None = Field(default=None, repr=False)
+    planned_analyzers: int = Field(default=0, ge=0)
 
     @field_validator("sha256", mode="before")
     @classmethod

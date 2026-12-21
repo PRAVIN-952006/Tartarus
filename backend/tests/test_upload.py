@@ -11,7 +11,7 @@ from PIL import Image
 from pydantic import SecretStr
 from pymongo.errors import PyMongoError
 
-from app.api.deps import get_submission_repository
+from app.api.deps import get_job_enqueuer, get_submission_repository
 from app.config import settings
 from app.main import app
 from app.services.passwords import decrypt_password
@@ -49,11 +49,15 @@ def upload_client(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "max_upload_size", 1024 * 1024)
 
     app.dependency_overrides[get_submission_repository] = lambda: repository
+    app.dependency_overrides[get_job_enqueuer] = lambda: (
+        lambda submission_id: None
+    )
 
     try:
         yield TestClient(app), repository, tmp_path
     finally:
         app.dependency_overrides.pop(get_submission_repository, None)
+        app.dependency_overrides.pop(get_job_enqueuer, None)
 
 
 def image_bytes(image_format="PNG"):
