@@ -32,7 +32,7 @@ export default function PassphraseInput({ value, onChange, disabled }) {
           aria-label={visible ? 'Hide passphrase' : 'Show passphrase'}
           aria-pressed={visible}
           aria-controls={inputId}
-          className="btn btn-ghost -mr-1.5 rounded-md p-1.5 text-ink-muted hover:text-ink"
+          className="btn btn-ghost btn-sm -mr-1 w-[34px] p-0 text-ink-muted hover:text-ink"
         >
           {visible ? (
             <EyeOff className="size-4" aria-hidden="true" />

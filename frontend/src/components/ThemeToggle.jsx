@@ -12,7 +12,7 @@ export default function ThemeToggle() {
       onClick={toggleTheme}
       aria-label={label}
       title={label}
-      className="btn btn-ghost p-2"
+      className="btn btn-ghost btn-sm w-[34px] p-0"
     >
       <Icon className="size-4" aria-hidden="true" />
     </button>

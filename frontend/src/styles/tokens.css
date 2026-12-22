@@ -6,7 +6,7 @@
  *
  * Contrast rules (each pair is at least 4.5:1 in both modes):
  *   - ink, ink-muted, crimson, maroon, gold and green are text colours.
- *     Use them on paper or paper-raised.
+ *     Use them on paper, paper-raised or paper-high.
  *   - Those colours also work as fills. Put `paper` text on top.
  *   - blossom and line are fills, not text colours. Put `ink` text on top.
  */
@@ -17,6 +17,7 @@
 
   --paper: #faf5ea;
   --paper-raised: #fffdf7;
+  --paper-high: #f1e8d6;
   --ink: #1c1714;
   --ink-muted: #5c5249;
   --line: #dccfb9;
@@ -30,14 +31,15 @@
 .dark {
   color-scheme: dark;
 
-  --paper: #16110f;
-  --paper-raised: #221a17;
-  --ink: #f5ecdd;
-  --ink-muted: #b8a999;
-  --line: #43352f;
-  --crimson: #f27083;
-  --maroon: #d9909b;
-  --blossom: #74394c;
-  --gold: #dfb252;
-  --green: #86c294;
+  --paper: #0b090a;
+  --paper-raised: #151213;
+  --paper-high: #1f1a1b;
+  --ink: #f4eded;
+  --ink-muted: #ab9fa0;
+  --line: #2e2728;
+  --crimson: #ff5c6f;
+  --maroon: #ff97a3;
+  --blossom: #4a1f29;
+  --gold: #f0bd5c;
+  --green: #6fd39a;
 }

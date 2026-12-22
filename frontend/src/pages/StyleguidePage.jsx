@@ -6,6 +6,7 @@ import { usePageTitle } from '../hooks/usePageTitle';
 const COLOURS = [
   { token: '--paper', fill: 'bg-paper', text: 'text-ink', use: 'Page background' },
   { token: '--paper-raised', fill: 'bg-paper-raised', text: 'text-ink', use: 'Navbar, footer, cards' },
+  { token: '--paper-high', fill: 'bg-paper-high', text: 'text-ink', use: 'Inputs, hover rows, keys, code' },
   { token: '--ink', fill: 'bg-ink', text: 'text-paper', use: 'Main text' },
   { token: '--ink-muted', fill: 'bg-ink-muted', text: 'text-paper', use: 'Secondary text' },
   { token: '--line', fill: 'bg-line', text: 'text-ink', use: 'Borders, tags, inline code' },
@@ -67,7 +68,7 @@ function ModePanel({ name, themeClass }) {
       aria-label={`${name} mode`}
       className={`${themeClass} min-w-0 space-y-8 rounded-lg border border-line bg-paper p-4 text-ink sm:p-6`}
     >
-      <p className="font-display text-2xl font-bold">{name} mode</p>
+      <p className="font-sans text-2xl font-[650] tracking-[-0.02em]">{name} mode</p>
 
       <Group title="Colours">
         <ul className="grid gap-3 sm:grid-cols-2">

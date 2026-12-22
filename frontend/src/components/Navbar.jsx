@@ -1,5 +1,6 @@
 import { Link, NavLink } from 'react-router-dom';
 import { NAV_LINKS, ROUTES } from '../lib/routes';
+import BrandMark from './BrandMark';
 import ThemeToggle from './ThemeToggle';
 
 export default function Navbar() {
@@ -8,10 +9,10 @@ export default function Navbar() {
       <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 px-4 py-3 sm:px-6">
         <Link
           to={ROUTES.UPLOAD}
-          className="flex items-center gap-2 font-display text-lg font-bold tracking-tight text-ink"
+          className="flex items-center gap-2.5 font-sans text-[17px] font-[650] tracking-[-0.02em] text-ink"
         >
-          <span className="inline-block h-2.5 w-2.5 rounded-full bg-crimson" aria-hidden="true" />
-          <span>TARTARUS</span>
+          <BrandMark className="text-crimson" />
+          <span>Tartarus</span>
         </Link>
 
         <nav

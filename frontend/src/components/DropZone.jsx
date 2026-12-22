@@ -170,7 +170,7 @@ export default function DropZone({
               <button
                 type="button"
                 onClick={onCancelUpload}
-                className="btn btn-ghost shrink-0 px-3 py-1.5 text-xs sm:text-sm"
+                className="btn btn-ghost btn-sm shrink-0"
               >
                 Cancel
               </button>
@@ -249,7 +249,7 @@ export default function DropZone({
               <button
                 type="button"
                 onClick={openPicker}
-                className="btn btn-outline px-3 py-1.5 text-xs sm:text-sm"
+                className="btn btn-outline btn-sm"
               >
                 Change
               </button>
@@ -257,7 +257,7 @@ export default function DropZone({
                 type="button"
                 onClick={onClear}
                 aria-label="Remove selected file"
-                className="btn btn-ghost p-2"
+                className="btn btn-ghost btn-sm w-[34px] p-0"
               >
                 <X className="size-4" aria-hidden="true" />
               </button>

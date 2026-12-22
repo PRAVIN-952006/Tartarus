@@ -9,15 +9,15 @@
   h4,
   h5,
   h6 {
-    @apply font-display font-bold text-ink;
+    @apply font-sans font-[650] text-ink tracking-[-0.01em];
   }
 
   h1 {
-    @apply text-4xl;
+    @apply text-4xl font-bold tracking-[-0.035em];
   }
 
   h2 {
-    @apply text-3xl;
+    @apply text-3xl tracking-[-0.02em];
   }
 
   h3 {
