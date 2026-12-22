@@ -82,8 +82,10 @@ class AnalyzerResult(BaseModel):
             if not path:
                 raise ValueError("files must not contain blank paths")
             posix = PurePosixPath(path.replace("\\", "/"))
+            normalized = posix.as_posix()
             if (
                 PureWindowsPath(path).drive
+                or PureWindowsPath(normalized).drive
                 or posix.is_absolute()
                 or not posix.parts
                 or ".." in posix.parts
@@ -91,7 +93,7 @@ class AnalyzerResult(BaseModel):
                 raise ValueError(
                     "files must be relative paths inside the submission result_dir"
                 )
-            cleaned.append(posix.as_posix())
+            cleaned.append(normalized)
         return cleaned
 
     def to_tool_result(

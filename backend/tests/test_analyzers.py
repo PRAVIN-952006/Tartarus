@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -82,6 +83,67 @@ class _CatchAllAnalyzer(BaseAnalyzer):
         return AnalyzerResult(status="nothing", summary="Checked")
 
 
+@register_analyzer
+class _CrashAnalyzer(BaseAnalyzer):
+    name = "crasher"
+    label = "Crasher"
+    supported_mimes = frozenset({"image/*"})
+    needs_password = True
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        raise RuntimeError(f"failed using {ctx.password}")
+
+
+class _TimeoutAnalyzer(BaseAnalyzer):
+    name = "slow_tool"
+    label = "Slow Tool"
+    supported_mimes = frozenset({"image/*"})
+    timeout = 2.5
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        raise subprocess.TimeoutExpired(cmd=["tool"], timeout=2.5)
+
+
+class _InfiniteLoopAnalyzer(BaseAnalyzer):
+    name = "infinite_loop"
+    label = "Infinite Loop"
+    supported_mimes = frozenset({"image/*"})
+    timeout = 0.5
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        while True:
+            pass
+
+
+class _LongLabelCrashAnalyzer(BaseAnalyzer):
+    name = "long_label_crash"
+    label = "L" * 600
+    supported_mimes = frozenset({"image/*"})
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        raise RuntimeError("boom")
+
+
+class _LongLabelTimeoutAnalyzer(BaseAnalyzer):
+    name = "long_label_timeout"
+    label = "T" * 600
+    supported_mimes = frozenset({"image/*"})
+    timeout = 0.4
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        time.sleep(10.0)
+        return AnalyzerResult(status="nothing", summary="unreachable")
+
+
+class _LongLabelInvalidReturnAnalyzer(BaseAnalyzer):
+    name = "long_label_invalid"
+    label = "I" * 600
+    supported_mimes = frozenset({"image/*"})
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        return "not-an-analyzer-result"  # type: ignore[return-value]
+
+
 def test_context_redacts_password_in_repr(tmp_path: Path) -> None:
     ctx = _make_ctx(tmp_path, password="super-secret-passphrase")
     assert "super-secret-passphrase" not in repr(ctx)
@@ -132,6 +194,8 @@ def test_analyzer_result_validation_and_tool_result_bridge() -> None:
         {"status": "found", "summary": "ok", "files": ["."]},
         {"status": "found", "summary": "ok", "files": ["./"]},
         {"status": "found", "summary": "ok", "files": ["C:/windows/system32"]},
+        {"status": "found", "summary": "ok", "files": ["./C:/out.png"]},
+        {"status": "found", "summary": "ok", "files": ["././D:\\secret.txt"]},
         {"status": "found", "summary": "ok", "extra_field": 1},
     ],
 )
@@ -235,6 +299,14 @@ def test_registry_rejects_invalid_and_duplicate_analyzers() -> None:
         def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
             return AnalyzerResult(status="nothing", summary="ok")
 
+    class _UnsupportedWildcardMime(BaseAnalyzer):
+        name = "wildcard_subtype"
+        label = "Wildcard Subtype"
+        supported_mimes = frozenset({"*/png"})
+
+        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+            return AnalyzerResult(status="nothing", summary="ok")
+
     class _NanTimeout(BaseAnalyzer):
         name = "nan_timeout"
         label = "NaN Timeout"
@@ -291,6 +363,7 @@ def test_registry_rejects_invalid_and_duplicate_analyzers() -> None:
         _EmptyLabel,
         _NoMimes,
         _BadMime,
+        _UnsupportedWildcardMime,
         _NanTimeout,
         _BoolTimeout,
     ):
@@ -368,25 +441,6 @@ def test_default_registry_discovers_file_size_analyzer() -> None:
 def test_run_analyzer_handles_timeout_and_hides_password_on_crash(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    @register_analyzer
-    class _CrashAnalyzer(BaseAnalyzer):
-        name = "crasher"
-        label = "Crasher"
-        supported_mimes = frozenset({"image/*"})
-        needs_password = True
-
-        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
-            raise RuntimeError(f"failed using {ctx.password}")
-
-    class _TimeoutAnalyzer(BaseAnalyzer):
-        name = "slow_tool"
-        label = "Slow Tool"
-        supported_mimes = frozenset({"image/*"})
-        timeout = 2.5
-
-        def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
-            raise subprocess.TimeoutExpired(cmd=["tool"], timeout=2.5)
-
     ctx = _make_ctx(tmp_path, password="top-secret-password-999")
     with caplog.at_level(logging.WARNING):
         crash_res = run_analyzer(_CrashAnalyzer(), ctx)
@@ -398,6 +452,37 @@ def test_run_analyzer_handles_timeout_and_hides_password_on_crash(
 
     assert timeout_res.status == "timeout"
     assert "2.5s" in timeout_res.summary
+
+
+def test_run_analyzer_enforces_timeout_on_hanging_python_analyzer(
+    tmp_path: Path,
+) -> None:
+    ctx = _make_ctx(tmp_path)
+    started = time.monotonic()
+    res = run_analyzer(_InfiniteLoopAnalyzer(), ctx)
+    elapsed = time.monotonic() - started
+
+    assert res.status == "timeout"
+    assert "0.5s" in res.summary
+    assert elapsed < 5.0
+
+
+def test_run_analyzer_bounds_generated_summaries_for_long_labels(
+    tmp_path: Path,
+) -> None:
+    ctx = _make_ctx(tmp_path)
+
+    crash_res = run_analyzer(_LongLabelCrashAnalyzer(), ctx)
+    timeout_res = run_analyzer(_LongLabelTimeoutAnalyzer(), ctx)
+    invalid_res = run_analyzer(_LongLabelInvalidReturnAnalyzer(), ctx)
+
+    for res, expected_status in (
+        (crash_res, "error"),
+        (timeout_res, "timeout"),
+        (invalid_res, "error"),
+    ):
+        assert res.status == expected_status
+        assert 1 <= len(res.summary) <= 500
 
 
 def test_file_size_analyzer_regular_empty_missing_and_directory(
