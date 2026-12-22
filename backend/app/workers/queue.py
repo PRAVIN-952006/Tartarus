@@ -25,7 +25,7 @@ def enqueue_submission(
     passphrases remain Fernet-encrypted in MongoDB until execution.
     """
     timeout = job_timeout if job_timeout is not None else settings.job_timeout_seconds
-    job_id = f"analyze:{submission_id}"
+    job_id = f"analyze-{submission_id}"
 
     if queue is not None:
         return queue.enqueue_call(

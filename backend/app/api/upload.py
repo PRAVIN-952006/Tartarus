@@ -113,7 +113,27 @@ async def upload_image(
                     status_code=503, detail="Unable to save submission"
                 ) from None
 
-            if existing.id == submission.id and existing.status == "queued":
+            should_enqueue = (
+                existing.id == submission.id and existing.status == "queued"
+            )
+            response_status = existing.status
+
+            if not should_enqueue and existing.status == "failed":
+                try:
+                    requeued = await repository.requeue_failed(existing.id)
+                except PyMongoError:
+                    raise HTTPException(
+                        status_code=503, detail="Unable to retry failed submission"
+                    ) from None
+                if requeued:
+                    should_enqueue = True
+                    response_status = "queued"
+                else:
+                    refreshed = await repository.get(existing.id)
+                    if refreshed is not None:
+                        response_status = refreshed.status
+
+            if should_enqueue:
                 try:
                     await run_in_threadpool(enqueue, existing.id)
                 except Exception:
@@ -136,7 +156,7 @@ async def upload_image(
             return {
                 "submission_id": existing.id,
                 "sha256": existing.sha256,
-                "status": existing.status,
+                "status": response_status,
             }
     finally:
         staged.temp_path.unlink(missing_ok=True)

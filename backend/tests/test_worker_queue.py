@@ -3,17 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import signal
+import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import pytest
 from bson.errors import InvalidDocument
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from redis import Redis
+from rq.job import Job
 
-from app.api.deps import get_submission_repository, get_tool_result_repository
+from app.api.deps import (
+    get_submission_repository,
+    get_tool_result_repository,
+)
 from app.api.submissions import router as submissions_router
 from app.models import Submission, SubmissionStatus, ToolResult
 from app.workers.analysis import process_submission, run_analyzer_isolated
@@ -26,8 +36,21 @@ class InMemorySubmissionRepo:
         self.items: dict[str, Submission] = {s.id: s for s in (initial or [])}
         self.status_history: list[SubmissionStatus] = []
 
+    async def add(self, submission: Submission) -> Submission:
+        for existing in self.items.values():
+            if (
+                existing.sha256 == submission.sha256
+                and existing.options_hash == submission.options_hash
+            ):
+                return existing
+        self.items[submission.id] = submission
+        return submission
+
     async def get(self, submission_id: str) -> Submission | None:
         return self.items.get(submission_id)
+
+    async def has_image_reference(self, sha256: str) -> bool:
+        return any(s.sha256 == sha256 for s in self.items.values())
 
     async def set_status(self, submission_id: str, status: SubmissionStatus) -> bool:
         sub = self.items.get(submission_id)
@@ -46,6 +69,14 @@ class InMemorySubmissionRepo:
         sub.status = "running"
         sub.planned_analyzers = planned_analyzers
         self.status_history.append("running")
+        return True
+
+    async def requeue_failed(self, submission_id: str) -> bool:
+        sub = self.items.get(submission_id)
+        if sub is None or sub.status != "failed":
+            return False
+        sub.status = "queued"
+        self.status_history.append("queued")
         return True
 
 
@@ -135,6 +166,37 @@ class _SlowAnalyzer:
 
 
 @dataclass
+class _SigtermIgnoringGrandchildAnalyzer:
+    name: str = "stubborn_child"
+    label: str = "Stubborn Child"
+    supported_mimes: frozenset[str] = field(default_factory=lambda: frozenset({"image/*"}))
+    deep_only: bool = False
+    needs_password: bool = False
+    timeout: float = 0.4
+
+    def run(self, ctx: StubAnalyzerContext) -> StubAnalyzerResult:
+        ctx.result_dir.mkdir(parents=True, exist_ok=True)
+        pid_file = ctx.result_dir / "grandchild.pid"
+        # Spawn a descendant in the same POSIX process group that ignores SIGTERM.
+        child = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)",
+            ]
+        )
+        pid_file.write_text(str(child.pid), encoding="utf-8")
+
+        # Parent exits promptly on SIGTERM while leaving the descendant alive.
+        def _exit_now(signum: int, frame: Any) -> None:
+            os._exit(0)
+
+        signal.signal(signal.SIGTERM, _exit_now)
+        time.sleep(30.0)
+        return StubAnalyzerResult(status="nothing", summary="Finished")
+
+
+@dataclass
 class _LeakyPasswordAnalyzer:
     name: str = "leaky"
     label: str = "Leaky"
@@ -150,6 +212,30 @@ class _LeakyPasswordAnalyzer:
             output=f"pw={ctx.password}",
             files=["bitplanes/r_bit_0.png"],
             meta={"echo": ctx.password},
+        )
+
+
+@dataclass
+class _SecretFilenameAnalyzer:
+    name: str = "secret_file"
+    label: str = "Secret File"
+    supported_mimes: frozenset[str] = field(default_factory=lambda: frozenset({"image/*"}))
+    deep_only: bool = False
+    needs_password: bool = True
+    timeout: float = 5.0
+
+    def run(self, ctx: StubAnalyzerContext) -> StubAnalyzerResult:
+        secret = ctx.password or "none"
+        rel = Path(f"extract_{secret}") / f"payload_{secret}.txt"
+        target = ctx.result_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("extracted-artifact-content", encoding="utf-8")
+        return StubAnalyzerResult(
+            status="found",
+            summary=f"Extracted with {secret}",
+            output="done",
+            files=[rel.as_posix()],
+            meta={},
         )
 
 
@@ -223,12 +309,13 @@ def test_process_submission_redacts_decrypted_password(tmp_path: Path) -> None:
     assert saved.files == ["bitplanes/r_bit_0.png"]
 
 
-def test_process_submission_preserves_file_paths_when_password_matches_filename(
+def test_process_submission_redacts_password_in_filenames_and_renames_artifacts(
     tmp_path: Path,
 ) -> None:
     sub = _make_submission(tmp_path, encrypted_password="enc")
     sub_repo = InMemorySubmissionRepo([sub])
     tool_repo = InMemoryToolResultRepo()
+    results_root = tmp_path / "results"
 
     asyncio.run(
         process_submission(
@@ -236,17 +323,26 @@ def test_process_submission_preserves_file_paths_when_password_matches_filename(
             sub_repo,
             tool_repo,
             context_factory=StubAnalyzerContext,
-            analyzers=[_LeakyPasswordAnalyzer()],
+            analyzers=[_SecretFilenameAnalyzer()],
             upload_dir=tmp_path,
-            results_root=tmp_path / "results",
+            results_root=results_root,
             runner=_in_process_runner,
-            password_decryptor=lambda _: "bit",
+            password_decryptor=lambda _: "topsecret99",
         )
     )
 
     saved = tool_repo.results[0]
-    assert "[redacted]" in saved.summary
-    assert saved.files == ["bitplanes/r_bit_0.png"]
+    assert len(saved.files) == 1
+    redacted_rel = saved.files[0]
+    assert "topsecret99" not in redacted_rel
+    assert "redacted" in redacted_rel
+
+    sub_dir = results_root / sub.id
+    old_path = sub_dir / "extract_topsecret99" / "payload_topsecret99.txt"
+    new_path = sub_dir / redacted_rel
+    assert not old_path.exists()
+    assert new_path.is_file()
+    assert new_path.read_text(encoding="utf-8") == "extracted-artifact-content"
 
 
 def test_process_submission_isolates_bson_serialization_errors(tmp_path: Path) -> None:
@@ -342,6 +438,55 @@ def test_process_submission_idempotent_on_duplicate_delivery(tmp_path: Path) -> 
     assert sub_repo.status_history == []
 
 
+def test_process_submission_marks_failed_on_setup_errors(tmp_path: Path) -> None:
+    # 1. Directory creation fails when results_root is an existing regular file.
+    sub_dir_err = _make_submission(tmp_path, submission_id="sub-mkdir-fail")
+    sub_repo_1 = InMemorySubmissionRepo([sub_dir_err])
+    tool_repo_1 = InMemoryToolResultRepo()
+    blocking_file = tmp_path / "not_a_dir"
+    blocking_file.write_text("blocker", encoding="utf-8")
+
+    with pytest.raises(OSError):
+        asyncio.run(
+            process_submission(
+                sub_dir_err.id,
+                sub_repo_1,
+                tool_repo_1,
+                context_factory=StubAnalyzerContext,
+                analyzers=[_FastOkAnalyzer()],
+                upload_dir=tmp_path,
+                results_root=blocking_file,
+                runner=_in_process_runner,
+            )
+        )
+    assert sub_dir_err.status == "failed"
+    assert sub_repo_1.status_history == ["running", "failed"]
+
+    # 2. Context initialization raises an unexpected exception.
+    sub_ctx_err = _make_submission(tmp_path, submission_id="sub-ctx-fail")
+    sub_repo_2 = InMemorySubmissionRepo([sub_ctx_err])
+    tool_repo_2 = InMemoryToolResultRepo()
+
+    def _broken_context_factory(**kwargs: Any) -> Any:
+        raise RuntimeError("context init failed")
+
+    with pytest.raises(RuntimeError, match="context init failed"):
+        asyncio.run(
+            process_submission(
+                sub_ctx_err.id,
+                sub_repo_2,
+                tool_repo_2,
+                context_factory=_broken_context_factory,
+                analyzers=[_FastOkAnalyzer()],
+                upload_dir=tmp_path,
+                results_root=tmp_path / "results_ok",
+                runner=_in_process_runner,
+            )
+        )
+    assert sub_ctx_err.status == "failed"
+    assert sub_repo_2.status_history == ["running", "failed"]
+
+
 def test_run_analyzer_isolated_kills_timed_out_child_process(tmp_path: Path) -> None:
     img = tmp_path / "sample.png"
     img.write_bytes(b"\x89PNG\r\n\x1a\n")
@@ -359,6 +504,61 @@ def test_run_analyzer_isolated_kills_timed_out_child_process(tmp_path: Path) -> 
     assert elapsed < 3.0
 
 
+def test_run_analyzer_isolated_kills_descendant_ignoring_sigterm(tmp_path: Path) -> None:
+    img = tmp_path / "sample.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n")
+    result_dir = tmp_path / "results_descendant"
+    ctx = StubAnalyzerContext(
+        file_path=img,
+        result_dir=result_dir,
+        mime="image/png",
+    )
+
+    payload = run_analyzer_isolated(
+        _SigtermIgnoringGrandchildAnalyzer(), ctx, timeout=2.0
+    )
+    assert payload["status"] == "timeout"
+
+    pid_file = result_dir / "grandchild.pid"
+    assert pid_file.is_file()
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+    # Give the OS a brief moment to reap the SIGKILLed process.
+    # On Linux inside containers without a zombie-reaping PID 1, a SIGKILLed
+    # orphan remains as State: Z (zombie) where os.kill(pid, 0) still succeeds.
+    def _is_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        status_path = Path(f"/proc/{pid}/status")
+        if status_path.is_file():
+            try:
+                for line in status_path.read_text(encoding="utf-8").splitlines():
+                    if line.startswith("State:"):
+                        return not line.split(":", 1)[1].strip().startswith("Z")
+            except OSError:
+                return False
+        return True
+
+    deadline = time.monotonic() + 2.0
+    alive = True
+    while time.monotonic() < deadline:
+        if not _is_alive(grandchild_pid):
+            alive = False
+            break
+        time.sleep(0.05)
+
+    if alive:
+        try:
+            os.kill(grandchild_pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    assert not alive, f"Grandchild process {grandchild_pid} survived process-group SIGKILL"
+
+
 def test_enqueue_submission_queues_only_submission_id() -> None:
     recorded: dict[str, Any] = {}
 
@@ -371,8 +571,29 @@ def test_enqueue_submission_queues_only_submission_id() -> None:
     assert job == "job-123"
     assert recorded["func"] == JOB_ENTRY_POINT
     assert recorded["args"] == ("sub-42",)
-    assert recorded["job_id"] == "analyze:sub-42"
+    assert recorded["job_id"] == "analyze-sub-42"
     assert recorded["timeout"] == 180
+
+
+def test_enqueue_submission_job_id_valid_in_real_rq() -> None:
+    # Verify real RQ accepts our hyphenated job ID format and rejects colons.
+    conn = Redis.from_url("redis://localhost:6379/0")
+    valid_job = Job.create(
+        JOB_ENTRY_POINT,
+        args=("sub-42",),
+        id="analyze-sub-42",
+        connection=conn,
+    )
+    assert valid_job.id == "analyze-sub-42"
+    assert ":" not in valid_job.id
+
+    with pytest.raises(ValueError, match="Job ID"):
+        Job.create(
+            JOB_ENTRY_POINT,
+            args=("sub-42",),
+            id="analyze:sub-42",
+            connection=conn,
+        )
 
 
 def test_get_submission_status_api_states_and_progress(tmp_path: Path) -> None:

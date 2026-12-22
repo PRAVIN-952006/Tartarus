@@ -8,12 +8,12 @@ This note explains how Tartarus runs image analysis asynchronously in Redis Queu
 
 1. **Upload (`POST /api/upload`)** validates the image, stores it atomically at `<UPLOAD_DIR>/<sha256>.bin`, saves the `Submission` document in MongoDB with `status="queued"`, and enqueues `app.workers.analysis.analyze_submission(submission_id)` onto RQ's `default` queue.
    - Deduplicated uploads (identical `sha256` + `options_hash`) return the existing submission without re-enqueueing duplicate jobs.
-   - If Redis is unreachable during enqueue, the new submission is marked `"failed"` and the API returns `503` so jobs are never silently stranded in `"queued"`.
+   - If Redis is unreachable during enqueue, the new submission is marked `"failed"` and the API returns `503` so jobs are never silently stranded in `"queued"`. A subsequent identical re-upload atomically transitions `failed → queued` and retries enqueueing.
 2. **Worker (`rq worker --url "$REDIS_URL" default`)** executes `analyze_submission(submission_id)`:
    - Loads registered analyzers from `app.analyzers` (with a minimal stub fallback in `app/workers/analyzer_stub.py` until `#159` merges).
    - Atomically claims the submission (`queued → running`) and records `planned_analyzers` via `SubmissionRepository.claim_for_processing()`. This guarantees idempotency if a job is ever redelivered.
    - Runs each analyzer sequentially in an isolated child process, writing each `ToolResult` to MongoDB immediately as it finishes.
-   - Marks the submission `"completed"` when all analyzers have been processed (or `"failed"` only if the uploaded file cannot be found or the passphrase cannot be decrypted).
+   - Marks the submission `"completed"` when all analyzers have been processed (or `"failed"` if setup, file lookup, or passphrase decryption fails).
 3. **Polling (`GET /api/submissions/{id}`)** reads the `Submission` and all persisted `ToolResult` documents:
    - Maps internal `"completed"` to `"done"` with `progress: 100`.
    - While `"running"`, computes `progress = min(99, 100 * completed_tools // planned_analyzers)` so the bar only reaches `100` once the submission itself transitions to `"done"`.
@@ -23,14 +23,14 @@ This note explains how Tartarus runs image analysis asynchronously in Redis Queu
 
 ## 2. Security & Secret Handling
 
-- **Opaque Redis payloads:** Only `submission_id` is placed in Redis. File paths are derived inside the worker from `settings.upload_dir`, preventing path-injection via queue payloads.
-- **No plaintext passphrases in Redis:** Optional passphrases are already Fernet-encrypted at rest in MongoDB (`Submission.encrypted_password`) by the upload service. The worker decrypts the passphrase in memory using `UPLOAD_PASSWORD_KEY`, passes it through `AnalyzerContext`, and scrubs any accidental occurrences of the passphrase from tool summaries, text output, and metadata before saving `ToolResult`s.
+- **Opaque Redis payloads:** Only `submission_id` is placed in Redis (with hyphenated job IDs `analyze-<submission_id>` to satisfy RQ's no-colon rule). File paths are derived inside the worker from `settings.upload_dir`, preventing path-injection via queue payloads.
+- **No plaintext passphrases in Redis:** Optional passphrases are already Fernet-encrypted at rest in MongoDB (`Submission.encrypted_password`) by the upload service. The worker decrypts the passphrase in memory using `UPLOAD_PASSWORD_KEY`, passes it through `AnalyzerContext`, scrubs any accidental occurrences of the passphrase from tool summaries, text output, metadata, and generated filenames (renaming matching artifacts on disk under `result_dir` so links stay valid) before saving `ToolResult`s.
 
 ---
 
 ## 3. Two-Level Timeouts & Crash Isolation
 
-- **Per-tool process isolation (`run_analyzer_isolated`):** Each analyzer executes in a spawned child process with its own POSIX session (`os.setsid()`). If a tool hangs, we send `SIGTERM` to its entire process group, wait briefly for cleanup, and escalate to `SIGKILL` — preventing orphaned subprocesses (like `binwalk` or `steghide`) from lingering after a timeout.
+- **Per-tool process isolation (`run_analyzer_isolated`):** Each analyzer executes in a spawned child process with its own POSIX session (`os.setsid()`). If a tool hangs, we send `SIGTERM` to its entire process group, wait for both the child and every process in its group to exit, and escalate to `SIGKILL` across the entire process group if any descendant remains alive — preventing orphaned subprocesses (like `binwalk` or `steghide`) from lingering after a timeout.
 - **Global soft + hard budget:** RQ enforces a hard job timeout (`JOB_TIMEOUT_SECONDS`, default `300s`). Inside the worker, we enforce a soft global deadline (`JOB_TIMEOUT_SECONDS - 15s`) and clamp each tool's timeout to `min(analyzer.timeout, remaining_budget)`. If the global budget runs out, remaining analyzers are recorded with `status="error"` (`analyzer_status="timeout"`) and the submission still finalizes cleanly instead of being abruptly killed by RQ.
 - **Fault isolation:** An unhandled exception, non-zero exit, malformed return type, or oversized output (`> 2 MB`) in one analyzer produces a single error `ToolResult` and never aborts the rest of the pipeline.
 

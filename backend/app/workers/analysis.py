@@ -80,6 +80,39 @@ def _child_execute(analyzer: Any, context: Any, destination: str) -> None:
     Path(destination).write_text(payload, encoding="utf-8")
 
 
+def _process_group_alive(pgid: int) -> bool:
+    """Return True if any process in the POSIX process group still exists."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _wait_for_group_exit(
+    process: multiprocessing.Process, pgid: int, timeout: float
+) -> bool:
+    """Wait until both the child process and every descendant in its group exit."""
+    deadline = monotonic() + timeout
+    remaining = deadline - monotonic()
+    if remaining > 0 and process.is_alive():
+        process.join(timeout=remaining)
+    while True:
+        if not process.is_alive() and not _process_group_alive(pgid):
+            return True
+        if monotonic() >= deadline:
+            return False
+        time_left = min(0.05, max(0.0, deadline - monotonic()))
+        if process.is_alive():
+            process.join(timeout=time_left)
+        else:
+            import time
+
+            time.sleep(time_left)
+
+
 def _terminate_process_group(process: multiprocessing.Process) -> None:
     """Gracefully terminate, then force-kill, the child's entire process group."""
     pid = process.pid
@@ -87,15 +120,22 @@ def _terminate_process_group(process: multiprocessing.Process) -> None:
         return
 
     if os.name == "posix":
-        for sig, wait_s in ((signal.SIGTERM, TERMINATE_GRACE_SECONDS), (signal.SIGKILL, 2.0)):
-            try:
-                os.killpg(pid, sig)
-            except (ProcessLookupError, PermissionError):
-                if process.is_alive():
-                    process.kill()
-            process.join(timeout=wait_s)
-            if not process.is_alive():
-                return
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            if process.is_alive():
+                process.terminate()
+
+        if _wait_for_group_exit(process, pid, TERMINATE_GRACE_SECONDS):
+            return
+
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        if process.is_alive():
+            process.kill()
+        _wait_for_group_exit(process, pid, 2.0)
     else:
         process.terminate()
         process.join(timeout=TERMINATE_GRACE_SECONDS)
@@ -174,8 +214,69 @@ def _redact_secrets(value: Any, secret: str | None) -> Any:
     return value
 
 
-def _sanitize_files(files: Any) -> list[str]:
-    """Keep only clean relative POSIX paths inside the submission result folder."""
+def _redact_path_segments(posix: PurePosixPath, secret: str) -> PurePosixPath:
+    """Replace occurrences of ``secret`` in every path segment with safe text."""
+    parts: list[str] = []
+    for part in posix.parts:
+        replaced = part.replace(secret, "redacted")
+        if replaced in {"", ".", ".."}:
+            replaced = "redacted"
+        parts.append(replaced)
+    return PurePosixPath(*parts)
+
+
+def _rename_secret_artifact(
+    result_dir: Path,
+    original: PurePosixPath,
+    redacted: PurePosixPath,
+) -> PurePosixPath:
+    """Rename an artifact containing a secret on disk so its link stays valid."""
+    root = result_dir.resolve()
+    src = (root / original.as_posix()).resolve()
+    if not src.is_relative_to(root) or not src.exists():
+        return redacted
+
+    candidate = redacted
+    counter = 1
+    while True:
+        dst = (root / candidate.as_posix()).resolve()
+        if not dst.is_relative_to(root):
+            return redacted
+        if not dst.exists() or dst == src:
+            break
+        stem = redacted.stem
+        suffix = "".join(redacted.suffixes)
+        base_name = stem[: -len(suffix)] if suffix and stem.endswith(suffix) else stem
+        new_name = f"{base_name}_{counter}{suffix}"
+        candidate = redacted.with_name(new_name)
+        counter += 1
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst != src:
+        src.rename(dst)
+        # Prune now-empty secret-named parent directories under result_dir.
+        parent = src.parent
+        while parent != root and parent.is_relative_to(root):
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
+    return candidate
+
+
+def _sanitize_files(
+    files: Any,
+    *,
+    result_dir: Path | None = None,
+    secret: str | None = None,
+) -> list[str]:
+    """Keep only clean relative POSIX paths inside the submission result folder.
+
+    When ``secret`` appears in an artifact path, the file is renamed on disk
+    under ``result_dir`` and the redacted relative path is returned so links
+    remain valid without leaking the passphrase.
+    """
     if not isinstance(files, list):
         return []
     safe: list[str] = []
@@ -187,7 +288,14 @@ def _sanitize_files(files: Any) -> list[str]:
             continue
         posix = PurePosixPath(cleaned.replace("\\", "/"))
         if not posix.is_absolute() and ".." not in posix.parts and posix.parts:
-            safe.append(posix.as_posix())
+            rel_str = posix.as_posix()
+            if secret and secret in rel_str:
+                redacted = _redact_path_segments(posix, secret)
+                if result_dir is not None:
+                    redacted = _rename_secret_artifact(result_dir, posix, redacted)
+                safe.append(redacted.as_posix())
+            else:
+                safe.append(rel_str)
     return safe
 
 
@@ -249,6 +357,7 @@ def _to_tool_result(
     payload: dict[str, Any],
     duration_ms: int,
     password: str | None,
+    result_dir: Path | None = None,
 ) -> ToolResult:
     """Convert raw analyzer output into a validated, password-redacted ToolResult."""
     raw_status = str(payload.get("status", "error"))
@@ -276,7 +385,11 @@ def _to_tool_result(
             "text": text_output if isinstance(text_output, str) else "",
             "meta": meta if isinstance(meta, dict) else {},
         },
-        files=_sanitize_files(payload.get("files", [])),
+        files=_sanitize_files(
+            payload.get("files", []),
+            result_dir=result_dir,
+            secret=password,
+        ),
         duration_ms=max(0, duration_ms),
     )
 
@@ -356,53 +469,55 @@ async def process_submission(
         )
         return submission
 
-    resolved_upload_dir = upload_dir if upload_dir is not None else Path(settings.upload_dir)
-    image_path = resolved_upload_dir / f"{submission.sha256}.bin"
-    if not image_path.is_file():
-        logger.error("Uploaded file missing for submission %s", submission.id)
-        await submissions.set_status(submission.id, "failed")
-        return await submissions.get(submission.id)
-
-    password: str | None = None
-    if submission.encrypted_password:
-        try:
-            password = password_decryptor(submission.encrypted_password)
-        except Exception as exc:  # noqa: BLE001
-            logger.error(
-                "Failed to decrypt passphrase for submission %s (%s)",
-                submission.id,
-                type(exc).__name__,
-            )
+    try:
+        resolved_upload_dir = (
+            upload_dir if upload_dir is not None else Path(settings.upload_dir)
+        )
+        image_path = resolved_upload_dir / f"{submission.sha256}.bin"
+        if not image_path.is_file():
+            logger.error("Uploaded file missing for submission %s", submission.id)
             await submissions.set_status(submission.id, "failed")
             return await submissions.get(submission.id)
 
-    resolved_results_root = (
-        results_root
-        if results_root is not None
-        else _resolve_results_root(resolved_upload_dir)
-    )
-    submission_result_dir = resolved_results_root / submission.id
-    submission_result_dir.mkdir(parents=True, exist_ok=True)
+        password: str | None = None
+        if submission.encrypted_password:
+            try:
+                password = password_decryptor(submission.encrypted_password)
+            except Exception as exc:  # noqa: BLE001
+                logger.error(
+                    "Failed to decrypt passphrase for submission %s (%s)",
+                    submission.id,
+                    type(exc).__name__,
+                )
+                await submissions.set_status(submission.id, "failed")
+                return await submissions.get(submission.id)
 
-    deep = bool(submission.options.get("deep", False))
-    context = _build_context(
-        context_factory,
-        file_path=image_path,
-        result_dir=submission_result_dir,
-        mime=submission.mime,
-        deep=deep,
-        password=password,
-        submission_id=submission.id,
-    )
+        resolved_results_root = (
+            results_root
+            if results_root is not None
+            else _resolve_results_root(resolved_upload_dir)
+        )
+        submission_result_dir = resolved_results_root / submission.id
+        submission_result_dir.mkdir(parents=True, exist_ok=True)
 
-    soft_limit = (
-        global_time_limit
-        if global_time_limit is not None
-        else max(1.0, float(settings.job_timeout_seconds - 15))
-    )
-    deadline = monotonic() + soft_limit
+        deep = bool(submission.options.get("deep", False))
+        context = _build_context(
+            context_factory,
+            file_path=image_path,
+            result_dir=submission_result_dir,
+            mime=submission.mime,
+            deep=deep,
+            password=password,
+            submission_id=submission.id,
+        )
 
-    try:
+        soft_limit = (
+            global_time_limit
+            if global_time_limit is not None
+            else max(1.0, float(settings.job_timeout_seconds - 15))
+        )
+        deadline = monotonic() + soft_limit
+
         for analyzer in valid_analyzers:
             started = monotonic()
             reason = _check_skip_reason(analyzer, context)
@@ -445,6 +560,7 @@ async def process_submission(
                 payload=payload,
                 duration_ms=duration_ms,
                 password=password,
+                result_dir=submission_result_dir,
             )
             try:
                 await tools.add(tool_result)
