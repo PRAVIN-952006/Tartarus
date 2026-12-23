@@ -26,6 +26,7 @@ from app.api.deps import (
 )
 from app.api.submissions import router as submissions_router
 from app.models import Submission, SubmissionStatus, ToolResult
+from app.utils.runner import run_tool
 from app.workers.analysis import process_submission, run_analyzer_isolated
 from app.workers.analyzer_stub import StubAnalyzerContext, StubAnalyzerResult
 from app.workers.queue import JOB_ENTRY_POINT, enqueue_submission
@@ -237,6 +238,44 @@ class _SecretFilenameAnalyzer:
             files=[rel.as_posix()],
             meta={},
         )
+
+
+@dataclass
+class _BrokenSkipReasonAnalyzer:
+    name: str = "broken_skip"
+    label: str = "Broken Skip"
+    supported_mimes: frozenset[str] = field(default_factory=lambda: frozenset({"image/*"}))
+    deep_only: bool = False
+    needs_password: bool = False
+    timeout: float = 5.0
+
+    def skip_reason(self, ctx: StubAnalyzerContext) -> str | None:
+        raise RuntimeError("skip check exploded")
+
+    def run(self, ctx: StubAnalyzerContext) -> StubAnalyzerResult:
+        return StubAnalyzerResult(status="nothing", summary="unreachable")
+
+
+@dataclass
+class _RealRunnerCliAnalyzer:
+    name: str = "real_runner_cli"
+    label: str = "Real Runner CLI"
+    supported_mimes: frozenset[str] = field(default_factory=lambda: frozenset({"image/*"}))
+    deep_only: bool = False
+    needs_password: bool = False
+    timeout: float = 0.8
+
+    def run(self, ctx: StubAnalyzerContext) -> StubAnalyzerResult:
+        ctx.result_dir.mkdir(parents=True, exist_ok=True)
+        (ctx.result_dir / "analyzer.pid").write_text(str(os.getpid()), encoding="utf-8")
+        cli_pid_file = ctx.result_dir / "cli.pid"
+        cli_script = (
+            "import os, pathlib, time; "
+            f"pathlib.Path({str(cli_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+            "time.sleep(30.0)"
+        )
+        run_tool([sys.executable, "-c", cli_script], timeout=30.0)
+        return StubAnalyzerResult(status="nothing", summary="unreachable")
 
 
 def _in_process_runner(analyzer: Any, ctx: Any, timeout: float) -> dict[str, Any]:
@@ -557,6 +596,146 @@ def test_run_analyzer_isolated_kills_descendant_ignoring_sigterm(tmp_path: Path)
         except ProcessLookupError:
             pass
     assert not alive, f"Grandchild process {grandchild_pid} survived process-group SIGKILL"
+
+
+def test_process_submission_marks_queued_failed_on_discovery_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sub = _make_submission(tmp_path, submission_id="sub-discovery-fail")
+    sub_repo = InMemorySubmissionRepo([sub])
+    tool_repo = InMemoryToolResultRepo()
+
+    def _broken_load_analyzers() -> Any:
+        raise ImportError("broken plugin module")
+
+    monkeypatch.setattr("app.workers.analysis.load_analyzers", _broken_load_analyzers)
+
+    with pytest.raises(ImportError, match="broken plugin module"):
+        asyncio.run(
+            process_submission(
+                sub.id,
+                sub_repo,
+                tool_repo,
+                upload_dir=tmp_path,
+                results_root=tmp_path / "results",
+            )
+        )
+
+    assert sub.status == "failed"
+    assert sub_repo.status_history == ["failed"]
+    assert tool_repo.results == []
+
+    # Non-queued submissions must not be overwritten if a duplicate job arrives.
+    done_sub = _make_submission(tmp_path, submission_id="sub-already-done", status="completed")
+    done_repo = InMemorySubmissionRepo([done_sub])
+    res = asyncio.run(
+        process_submission(
+            done_sub.id,
+            done_repo,
+            tool_repo,
+            upload_dir=tmp_path,
+            results_root=tmp_path / "results",
+        )
+    )
+    assert res is not None
+    assert res.status == "completed"
+    assert done_repo.status_history == []
+
+
+def test_process_submission_isolates_skip_reason_errors_and_runs_next_analyzer(
+    tmp_path: Path,
+) -> None:
+    sub = _make_submission(tmp_path, submission_id="sub-skip-err")
+    sub_repo = InMemorySubmissionRepo([sub])
+    tool_repo = InMemoryToolResultRepo()
+
+    result_sub = asyncio.run(
+        process_submission(
+            sub.id,
+            sub_repo,
+            tool_repo,
+            context_factory=StubAnalyzerContext,
+            analyzers=[_BrokenSkipReasonAnalyzer(), _FastOkAnalyzer()],
+            upload_dir=tmp_path,
+            results_root=tmp_path / "results",
+            runner=_in_process_runner,
+        )
+    )
+
+    assert result_sub is not None
+    assert result_sub.status == "completed"
+    assert len(tool_repo.results) == 2
+    by_tool = {r.tool: r for r in tool_repo.results}
+    assert by_tool["broken_skip"].status == "error"
+    assert "RuntimeError" in by_tool["broken_skip"].summary
+    assert by_tool["fast_ok"].status == "ok"
+
+
+def test_worker_timeout_terminates_detached_run_tool_cli_process(
+    tmp_path: Path,
+) -> None:
+    sub = _make_submission(tmp_path, submission_id="sub-cli-timeout")
+    sub_repo = InMemorySubmissionRepo([sub])
+    tool_repo = InMemoryToolResultRepo()
+    results_root = tmp_path / "results_cli"
+
+    started = time.monotonic()
+    result_sub = asyncio.run(
+        process_submission(
+            sub.id,
+            sub_repo,
+            tool_repo,
+            context_factory=StubAnalyzerContext,
+            analyzers=[_RealRunnerCliAnalyzer()],
+            upload_dir=tmp_path,
+            results_root=results_root,
+        )
+    )
+    elapsed = time.monotonic() - started
+
+    assert result_sub is not None
+    assert result_sub.status == "completed"
+    assert elapsed < 5.0
+    assert len(tool_repo.results) == 1
+    saved = tool_repo.results[0]
+    assert saved.status == "error"
+    assert saved.output["analyzer_status"] == "timeout"
+
+    sub_dir = results_root / sub.id
+    analyzer_pid = int((sub_dir / "analyzer.pid").read_text(encoding="utf-8").strip())
+    cli_pid = int((sub_dir / "cli.pid").read_text(encoding="utf-8").strip())
+    assert analyzer_pid != cli_pid
+
+    def _is_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        status_path = Path(f"/proc/{pid}/status")
+        if status_path.is_file():
+            try:
+                for line in status_path.read_text(encoding="utf-8").splitlines():
+                    if line.startswith("State:"):
+                        return not line.split(":", 1)[1].strip().startswith("Z")
+            except OSError:
+                return False
+        return True
+
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if not _is_alive(analyzer_pid) and not _is_alive(cli_pid):
+            break
+        time.sleep(0.05)
+
+    for pid in (analyzer_pid, cli_pid):
+        if _is_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            pytest.fail(f"Process {pid} survived worker timeout cleanup")
 
 
 def test_enqueue_submission_queues_only_submission_id() -> None:

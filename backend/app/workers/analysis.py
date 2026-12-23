@@ -11,6 +11,7 @@ import multiprocessing
 import os
 import re
 import signal
+import sys
 import tempfile
 from collections.abc import Callable, Sequence
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -37,6 +38,14 @@ logger = logging.getLogger(__name__)
 MAX_RESULT_BYTES = 2 * 1024 * 1024
 TERMINATE_GRACE_SECONDS = 1.5
 _TOOL_NAME_RE = re.compile(r"^[a-z0-9_.-]{1,64}$")
+
+
+class _AnalyzerTerminated(BaseException):
+    """Raised inside an isolated analyzer child on SIGTERM so cleanup runs."""
+
+
+def _handle_sigterm(_signum: int, _frame: object) -> None:
+    raise _AnalyzerTerminated()
 _VALID_ANALYZER_STATUSES = frozenset({"found", "nothing", "error", "timeout", "skipped"})
 _STATUS_TO_TOOL_STATUS: dict[str, ToolStatus] = {
     "found": "ok",
@@ -62,6 +71,7 @@ def _child_execute(analyzer: Any, context: Any, destination: str) -> None:
     """Execute one analyzer in a dedicated process group and write bounded JSON."""
     if os.name == "posix":
         os.setsid()
+        signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
         raw_result = analyzer.run(context)
         data = _serialize_result(raw_result)
@@ -70,6 +80,8 @@ def _child_execute(analyzer: Any, context: Any, destination: str) -> None:
             payload = json.dumps(
                 {"status": "error", "summary": "Analyzer output exceeded size limit."}
             )
+    except _AnalyzerTerminated:
+        sys.exit(128 + signal.SIGTERM)
     except Exception as exc:  # noqa: BLE001 - isolate arbitrary plugin crashes
         payload = json.dumps(
             {
@@ -446,8 +458,23 @@ async def process_submission(
         logger.warning("Submission %s not found; skipping job", submission_id)
         return None
 
+    if submission.status != "queued":
+        logger.info(
+            "Submission %s already claimed or not queued (status=%s)",
+            submission.id,
+            submission.status,
+        )
+        return submission
+
     if context_factory is None or analyzers is None:
-        loaded_factory, loaded_analyzers = load_analyzers()
+        try:
+            loaded_factory, loaded_analyzers = load_analyzers()
+        except Exception:
+            logger.exception(
+                "Analyzer discovery failed for submission %s", submission.id
+            )
+            await submissions.set_status(submission.id, "failed")
+            raise
         context_factory = context_factory or loaded_factory
         analyzers = loaded_analyzers if analyzers is None else analyzers
 
@@ -520,39 +547,59 @@ async def process_submission(
 
         for analyzer in valid_analyzers:
             started = monotonic()
-            reason = _check_skip_reason(analyzer, context)
-            if reason is not None:
-                payload: dict[str, Any] = {"status": "skipped", "summary": reason}
-                duration_ms = 0
-            else:
-                remaining = deadline - monotonic()
-                per_tool_timeout = float(
-                    getattr(analyzer, "timeout", settings.default_tool_timeout_seconds)
+            skip_failed = False
+            reason: str | None = None
+            try:
+                reason = _check_skip_reason(analyzer, context)
+            except Exception as exc:  # noqa: BLE001 - isolate buggy skip_reason()
+                logger.error(
+                    "skip_reason() failed for %s on submission %s (%s)",
+                    analyzer.name,
+                    submission.id,
+                    type(exc).__name__,
                 )
-                effective_timeout = min(per_tool_timeout, remaining)
-                if effective_timeout <= 0:
-                    payload = {
-                        "status": "timeout",
-                        "summary": "Global job time limit reached.",
-                    }
+                payload: dict[str, Any] = {
+                    "status": "error",
+                    "summary": f"Analyzer skip check failed ({type(exc).__name__}).",
+                }
+                duration_ms = int((monotonic() - started) * 1000)
+                skip_failed = True
+
+            if not skip_failed:
+                if reason is not None:
+                    payload = {"status": "skipped", "summary": reason}
                     duration_ms = 0
                 else:
-                    try:
-                        payload = await asyncio.to_thread(
-                            runner, analyzer, context, effective_timeout
+                    remaining = deadline - monotonic()
+                    per_tool_timeout = float(
+                        getattr(
+                            analyzer, "timeout", settings.default_tool_timeout_seconds
                         )
-                    except Exception as exc:  # noqa: BLE001 - never let one tool kill the job
-                        logger.error(
-                            "Runner failed for %s on submission %s (%s)",
-                            analyzer.name,
-                            submission.id,
-                            type(exc).__name__,
-                        )
+                    )
+                    effective_timeout = min(per_tool_timeout, remaining)
+                    if effective_timeout <= 0:
                         payload = {
-                            "status": "error",
-                            "summary": f"Analyzer failed unexpectedly ({type(exc).__name__}).",
+                            "status": "timeout",
+                            "summary": "Global job time limit reached.",
                         }
-                    duration_ms = int((monotonic() - started) * 1000)
+                        duration_ms = 0
+                    else:
+                        try:
+                            payload = await asyncio.to_thread(
+                                runner, analyzer, context, effective_timeout
+                            )
+                        except Exception as exc:  # noqa: BLE001 - never let one tool kill the job
+                            logger.error(
+                                "Runner failed for %s on submission %s (%s)",
+                                analyzer.name,
+                                submission.id,
+                                type(exc).__name__,
+                            )
+                            payload = {
+                                "status": "error",
+                                "summary": f"Analyzer failed unexpectedly ({type(exc).__name__}).",
+                            }
+                        duration_ms = int((monotonic() - started) * 1000)
 
             tool_result = _to_tool_result(
                 submission_id=submission.id,
