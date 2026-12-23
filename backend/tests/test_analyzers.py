@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -21,6 +23,7 @@ from app.analyzers import (
     run_analyzer,
 )
 from app.analyzers.file_size import FileSizeAnalyzer
+from app.utils.runner import run_tool
 
 
 def _make_ctx(
@@ -113,6 +116,24 @@ class _InfiniteLoopAnalyzer(BaseAnalyzer):
     def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
         while True:
             pass
+
+
+class _SlowCliAnalyzer(BaseAnalyzer):
+    name = "slow_cli"
+    label = "Slow CLI"
+    supported_mimes = frozenset({"image/*"})
+    timeout = 0.8
+
+    def run(self, ctx: AnalyzerContext) -> AnalyzerResult:
+        (ctx.result_dir / "analyzer.pid").write_text(str(os.getpid()), encoding="utf-8")
+        cli_pid_file = ctx.result_dir / "cli.pid"
+        cli_script = (
+            "import os, pathlib, time; "
+            f"pathlib.Path({str(cli_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+            "time.sleep(30.0)"
+        )
+        run_tool([sys.executable, "-c", cli_script], timeout=30.0)
+        return AnalyzerResult(status="nothing", summary="unreachable")
 
 
 class _LongLabelCrashAnalyzer(BaseAnalyzer):
@@ -465,6 +486,35 @@ def test_run_analyzer_enforces_timeout_on_hanging_python_analyzer(
     assert res.status == "timeout"
     assert "0.5s" in res.summary
     assert elapsed < 5.0
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def test_run_analyzer_timeout_terminates_actual_run_tool_cli_process(
+    tmp_path: Path,
+) -> None:
+    ctx = _make_ctx(tmp_path)
+    started = time.monotonic()
+    res = run_analyzer(_SlowCliAnalyzer(), ctx)
+    elapsed = time.monotonic() - started
+
+    assert res.status == "timeout"
+    assert "0.8s" in res.summary
+    assert elapsed < 5.0
+
+    analyzer_pid = int((ctx.result_dir / "analyzer.pid").read_text(encoding="utf-8"))
+    cli_pid = int((ctx.result_dir / "cli.pid").read_text(encoding="utf-8"))
+    assert analyzer_pid != cli_pid
+    assert not _pid_alive(analyzer_pid)
+    assert not _pid_alive(cli_pid)
 
 
 def test_run_analyzer_bounds_generated_summaries_for_long_labels(

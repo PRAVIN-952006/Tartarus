@@ -10,6 +10,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -36,7 +37,15 @@ _MIME_PATTERN_RE = re.compile(
 )
 _INTERNAL_MODULES = frozenset({"base", "registry"})
 _MAX_SUMMARY_LENGTH = 500
-_TERMINATE_GRACE_SECONDS = 1.0
+_TERMINATE_GRACE_SECONDS = 1.5
+
+
+class _AnalyzerTerminated(BaseException):
+    """Raised inside an isolated analyzer child on SIGTERM so cleanup runs."""
+
+
+def _handle_sigterm(_signum: int, _frame: object) -> None:
+    raise _AnalyzerTerminated()
 
 
 def _bounded_summary(label: str, suffix: str) -> str:
@@ -302,8 +311,11 @@ def _isolated_analyzer_child(
     """Execute one analyzer inside an isolated process group and write JSON."""
     if os.name == "posix":
         os.setsid()
+        signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
         result = analyzer.run(ctx)
+    except _AnalyzerTerminated:
+        sys.exit(128 + signal.SIGTERM)
     except (TimeoutError, subprocess.TimeoutExpired):
         payload: dict[str, object] = {"kind": "timeout"}
     except Exception as exc:  # noqa: BLE001 - isolate arbitrary plugin failures

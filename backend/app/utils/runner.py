@@ -126,56 +126,66 @@ def run_tool(
         )
         pgid = proc.pid
 
-        assert proc.stdout is not None
-        assert proc.stderr is not None
-
-        out_buf = _PipeBuffer(fd=proc.stdout.fileno(), max_bytes=max_output_bytes)
-        err_buf = _PipeBuffer(fd=proc.stderr.fileno(), max_bytes=max_output_bytes)
-
-        os.set_blocking(out_buf.fd, False)
-        os.set_blocking(err_buf.fd, False)
-
-        selector = selectors.DefaultSelector()
-        selector.register(out_buf.fd, selectors.EVENT_READ, data=out_buf)
-        selector.register(err_buf.fd, selectors.EVENT_READ, data=err_buf)
-
-        deadline = time.monotonic() + timeout
-        cleanup_deadline: float | None = None
-        timed_out = False
-
         try:
-            while selector.get_map() or proc.poll() is None:
-                now = time.monotonic()
-                if not timed_out and now >= deadline:
-                    timed_out = True
-                    _kill_process_group(pgid, proc)
-                    logger.warning("Tool %s timed out after %.2fs", tool_name, timeout)
-                    cleanup_deadline = time.monotonic() + _KILL_GRACE_SECONDS
-                elif cleanup_deadline is not None and now >= cleanup_deadline:
-                    break
+            assert proc.stdout is not None
+            assert proc.stderr is not None
 
-                active_deadline = cleanup_deadline if cleanup_deadline is not None else deadline
-                wait_for = max(0.0, min(active_deadline - time.monotonic(), _POLL_INTERVAL_SECONDS))
+            out_buf = _PipeBuffer(fd=proc.stdout.fileno(), max_bytes=max_output_bytes)
+            err_buf = _PipeBuffer(fd=proc.stderr.fileno(), max_bytes=max_output_bytes)
 
-                events = selector.select(timeout=wait_for)
-                for key, _ in events:
-                    buf: _PipeBuffer = key.data
-                    try:
-                        chunk = os.read(buf.fd, _CHUNK_SIZE)
-                    except BlockingIOError:
-                        continue
-                    except OSError:
-                        selector.unregister(key.fileobj)
-                        continue
+            os.set_blocking(out_buf.fd, False)
+            os.set_blocking(err_buf.fd, False)
 
-                    if not chunk:
-                        selector.unregister(key.fileobj)
-                    else:
-                        buf.append(chunk)
+            selector = selectors.DefaultSelector()
+            selector.register(out_buf.fd, selectors.EVENT_READ, data=out_buf)
+            selector.register(err_buf.fd, selectors.EVENT_READ, data=err_buf)
+
+            deadline = time.monotonic() + timeout
+            cleanup_deadline: float | None = None
+            timed_out = False
+
+            try:
+                while selector.get_map() or proc.poll() is None:
+                    now = time.monotonic()
+                    if not timed_out and now >= deadline:
+                        timed_out = True
+                        _kill_process_group(pgid, proc)
+                        logger.warning("Tool %s timed out after %.2fs", tool_name, timeout)
+                        cleanup_deadline = time.monotonic() + _KILL_GRACE_SECONDS
+                    elif cleanup_deadline is not None and now >= cleanup_deadline:
+                        break
+
+                    active_deadline = cleanup_deadline if cleanup_deadline is not None else deadline
+                    wait_for = max(
+                        0.0, min(active_deadline - time.monotonic(), _POLL_INTERVAL_SECONDS)
+                    )
+
+                    events = selector.select(timeout=wait_for)
+                    for key, _ in events:
+                        buf: _PipeBuffer = key.data
+                        try:
+                            chunk = os.read(buf.fd, _CHUNK_SIZE)
+                        except BlockingIOError:
+                            continue
+                        except OSError:
+                            selector.unregister(key.fileobj)
+                            continue
+
+                        if not chunk:
+                            selector.unregister(key.fileobj)
+                        else:
+                            buf.append(chunk)
+            finally:
+                selector.close()
+        except BaseException:
+            if proc.poll() is None or _group_alive(pgid):
+                _kill_process_group(pgid, proc)
+            raise
         finally:
-            selector.close()
-            proc.stdout.close()
-            proc.stderr.close()
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
 
     truncated = out_buf.truncated or err_buf.truncated
     logger.debug(
