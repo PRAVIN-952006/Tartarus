@@ -89,6 +89,22 @@ class InMemoryToolResultRepo:
         self.results.append(result)
         return result
 
+    async def upsert(self, result: ToolResult) -> ToolResult:
+        added = await self.add(result)
+        existing_idx = next(
+            (
+                idx
+                for idx, existing in enumerate(self.results[:-1])
+                if existing.submission_id == added.submission_id
+                and existing.tool == added.tool
+            ),
+            None,
+        )
+        if existing_idx is not None:
+            self.results[existing_idx] = added
+            self.results.pop()
+        return added
+
     async def list_for_submission(self, submission_id: str) -> list[ToolResult]:
         return [r for r in self.results if r.submission_id == submission_id]
 
@@ -910,4 +926,188 @@ def test_process_submission_retry_skips_completed_tools_without_duplicates(
     assert result_sub.status == "completed"
     assert executed == ["second_tool"]
     assert [r.tool for r in tool_repo.results] == ["fast_ok", "second_tool"]
+
+
+def test_selective_retry_keeps_ok_and_skipped_reruns_error_and_unfinished_repeatedly(
+    tmp_path: Path,
+) -> None:
+    sub = _make_submission(
+        tmp_path,
+        submission_id="sub-selective-retry",
+        status="failed",
+        deep=False,
+    )
+    sub.planned_analyzers = 4
+    sub_repo = InMemorySubmissionRepo([sub])
+    tool_repo = InMemoryToolResultRepo()
+
+    test_app = FastAPI()
+    test_app.include_router(submissions_router, prefix="/api")
+    test_app.dependency_overrides[get_submission_repository] = lambda: sub_repo
+    test_app.dependency_overrides[get_tool_result_repository] = lambda: tool_repo
+    client = TestClient(test_app)
+
+    tool_repo.results.extend(
+        [
+            ToolResult(
+                submission_id=sub.id,
+                tool="ok_tool",
+                status="ok",
+                summary="Initial OK",
+                output={"analyzer_status": "found", "text": "", "meta": {}},
+                files=[],
+                duration_ms=5,
+            ),
+            ToolResult(
+                submission_id=sub.id,
+                tool="skipped_tool",
+                status="skipped",
+                summary="Requires deep analysis mode",
+                output={"analyzer_status": "skipped", "text": "", "meta": {}},
+                files=[],
+                duration_ms=0,
+            ),
+            ToolResult(
+                submission_id=sub.id,
+                tool="failed_tool",
+                status="error",
+                summary="Initial transient failure",
+                output={"analyzer_status": "error", "text": "", "meta": {}},
+                files=[],
+                duration_ms=7,
+            ),
+        ]
+    )
+
+    analyzers = [
+        _FastOkAnalyzer(name="ok_tool"),
+        _FastOkAnalyzer(name="skipped_tool", deep_only=True),
+        _FastOkAnalyzer(name="failed_tool"),
+        _FastOkAnalyzer(name="unfinished_tool"),
+    ]
+
+    retry1_executed: list[str] = []
+    seen_before_retry1_replace: dict[str, Any] = {}
+
+    def _retry1_runner(analyzer: Any, ctx: Any, timeout: float) -> dict[str, Any]:
+        retry1_executed.append(analyzer.name)
+        if analyzer.name == "failed_tool":
+            # Verify old error stays readable via status API until replacement is saved.
+            snapshot = client.get(f"/api/submissions/{sub.id}").json()
+            seen_before_retry1_replace.update(
+                {r["tool"]: (r["status"], r["summary"]) for r in snapshot["results"]}
+            )
+            return {"status": "error", "summary": "Second transient failure"}
+        if analyzer.name == "unfinished_tool":
+            raise RuntimeError("Worker interrupted before saving unfinished_tool")
+        return _in_process_runner(analyzer, ctx, timeout)
+
+    # Simulate DB write failure right after unfinished_tool's runner raises or
+    # fail the retry cleanly when unfinished_tool raises during result persistence.
+    orig_upsert = tool_repo.upsert
+
+    async def _fail_unfinished_once(result: ToolResult) -> ToolResult:
+        if result.tool == "unfinished_tool" and len(retry2_executed) == 0:
+            raise RuntimeError("Simulated persistence failure before unfinished_tool completes")
+        return await orig_upsert(result)
+
+    retry2_executed: list[str] = []
+    tool_repo.upsert = _fail_unfinished_once  # type: ignore[method-assign]
+
+    assert asyncio.run(sub_repo.requeue_failed(sub.id)) is True
+    with pytest.raises(RuntimeError, match="Simulated persistence failure"):
+        asyncio.run(
+            process_submission(
+                sub.id,
+                sub_repo,
+                tool_repo,
+                context_factory=StubAnalyzerContext,
+                analyzers=analyzers,
+                upload_dir=tmp_path,
+                results_root=tmp_path / "results_sel_retry",
+                runner=_retry1_runner,
+            )
+        )
+
+    assert retry1_executed == ["failed_tool", "unfinished_tool"]
+    assert seen_before_retry1_replace["failed_tool"] == (
+        "error",
+        "Initial transient failure",
+    )
+    assert sub.status == "failed"
+    assert [r.tool for r in tool_repo.results] == [
+        "ok_tool",
+        "skipped_tool",
+        "failed_tool",
+    ]
+    by_tool_after_r1 = {r.tool: r for r in tool_repo.results}
+    assert by_tool_after_r1["failed_tool"].status == "error"
+    assert by_tool_after_r1["failed_tool"].summary == "Second transient failure"
+
+    # Repeated retry (#2): failed_tool and unfinished_tool rerun and succeed cleanly.
+    seen_before_retry2_replace: dict[str, Any] = {}
+
+    def _retry2_runner(analyzer: Any, ctx: Any, timeout: float) -> dict[str, Any]:
+        retry2_executed.append(analyzer.name)
+        if analyzer.name == "failed_tool":
+            snapshot = client.get(f"/api/submissions/{sub.id}").json()
+            seen_before_retry2_replace.update(
+                {r["tool"]: (r["status"], r["summary"]) for r in snapshot["results"]}
+            )
+            return {"status": "found", "summary": "Recovered on retry 2"}
+        if analyzer.name == "unfinished_tool":
+            return {"status": "found", "summary": "Completed on retry 2"}
+        return _in_process_runner(analyzer, ctx, timeout)
+
+    assert asyncio.run(sub_repo.requeue_failed(sub.id)) is True
+    final_sub = asyncio.run(
+        process_submission(
+            sub.id,
+            sub_repo,
+            tool_repo,
+            context_factory=StubAnalyzerContext,
+            analyzers=analyzers,
+            upload_dir=tmp_path,
+            results_root=tmp_path / "results_sel_retry",
+            runner=_retry2_runner,
+        )
+    )
+
+    assert retry2_executed == ["failed_tool", "unfinished_tool"]
+    assert seen_before_retry2_replace["failed_tool"] == (
+        "error",
+        "Second transient failure",
+    )
+    assert final_sub is not None
+    assert final_sub.status == "completed"
+
+    assert [r.tool for r in tool_repo.results] == [
+        "ok_tool",
+        "skipped_tool",
+        "failed_tool",
+        "unfinished_tool",
+    ]
+    by_tool = {r.tool: r for r in tool_repo.results}
+    assert by_tool["ok_tool"].status == "ok"
+    assert by_tool["ok_tool"].summary == "Initial OK"
+    assert by_tool["skipped_tool"].status == "skipped"
+    assert by_tool["skipped_tool"].summary == "Requires deep analysis mode"
+    assert by_tool["failed_tool"].status == "ok"
+    assert by_tool["failed_tool"].summary == "Recovered on retry 2"
+    assert by_tool["unfinished_tool"].status == "ok"
+    assert by_tool["unfinished_tool"].summary == "Completed on retry 2"
+
+    status_resp = client.get(f"/api/submissions/{sub.id}")
+    assert status_resp.status_code == 200
+    body = status_resp.json()
+    assert body["status"] == "done"
+    assert body["progress"] == 100
+    assert body["completed_tools"] == 4
+    assert body["total_tools"] == 4
+    assert [r["tool"] for r in body["results"]] == [
+        "ok_tool",
+        "skipped_tool",
+        "failed_tool",
+        "unfinished_tool",
+    ]
 

@@ -118,3 +118,40 @@ def test_tool_results_expire_at_stored_deadline() -> None:
     db[TOOL_RESULTS].create_index.assert_awaited_once_with(
         "expires_at", expireAfterSeconds=0, name="tool_result_ttl"
     )
+
+
+def test_upsert_replaces_existing_tool_result_preserving_expiry() -> None:
+    db = {SUBMISSIONS: AsyncMock(), TOOL_RESULTS: AsyncMock()}
+    expiry = NOW + timedelta(hours=6)
+    db[SUBMISSIONS].find_one.return_value = {"expires_at": expiry}
+    result = ToolResult(
+        submission_id="sample",
+        tool="lsb",
+        status="ok",
+        summary="Recovered on retry",
+        duration_ms=12,
+    )
+    repo = ToolResultRepository(db)  # type: ignore[arg-type]
+
+    asyncio.run(repo.upsert(result))
+
+    db[SUBMISSIONS].find_one.assert_awaited_once_with({"_id": "sample"}, {"expires_at": 1})
+    db[TOOL_RESULTS].delete_one.assert_not_awaited()
+    db[TOOL_RESULTS].delete_many.assert_not_awaited()
+    db[TOOL_RESULTS].replace_one.assert_awaited_once()
+    call_args = db[TOOL_RESULTS].replace_one.await_args
+    assert call_args.args[0] == {"submission_id": "sample", "tool": "lsb"}
+    replaced_doc = call_args.args[1]
+    assert replaced_doc["expires_at"] == expiry
+    assert ToolResult.from_document(replaced_doc) == result
+    assert call_args.kwargs == {"upsert": True}
+
+
+def test_upsert_missing_submission_prevents_orphan_result() -> None:
+    db = {SUBMISSIONS: AsyncMock(), TOOL_RESULTS: AsyncMock()}
+    db[SUBMISSIONS].find_one.return_value = None
+    repo = ToolResultRepository(db)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="missing submission"):
+        asyncio.run(repo.upsert(make_result()))
+    db[TOOL_RESULTS].replace_one.assert_not_awaited()
