@@ -1,17 +1,11 @@
-"""FastAPI dependencies for database access.
+"""FastAPI dependencies for database access and background job queueing."""
 
-Routes ask for a repository instead of a collection:
-
-    @router.get("/submissions/{submission_id}")
-    async def read_submission(
-        submission_id: str,
-        repository: SubmissionRepository = Depends(get_submission_repository),
-    ):
-        return await repository.get(submission_id)
-"""
+from collections.abc import Callable
+from typing import Any
 
 from app.db.client import get_database
 from app.db.repository import SubmissionRepository, ToolResultRepository
+from app.workers.queue import enqueue_submission
 
 
 def get_submission_repository() -> SubmissionRepository:
@@ -22,3 +16,8 @@ def get_submission_repository() -> SubmissionRepository:
 def get_tool_result_repository() -> ToolResultRepository:
     """Return a tool result repository bound to the shared database."""
     return ToolResultRepository(get_database())
+
+
+def get_job_enqueuer() -> Callable[[str], Any]:
+    """Return the callable used to enqueue analysis jobs in Redis (RQ)."""
+    return enqueue_submission

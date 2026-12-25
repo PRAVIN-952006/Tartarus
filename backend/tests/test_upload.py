@@ -11,7 +11,7 @@ from PIL import Image
 from pydantic import SecretStr
 from pymongo.errors import PyMongoError
 
-from app.api.deps import get_submission_repository
+from app.api.deps import get_job_enqueuer, get_submission_repository
 from app.config import settings
 from app.main import app
 from app.services.passwords import decrypt_password
@@ -26,6 +26,12 @@ class FakeRepository:
     async def find_by_fingerprint(self, sha256, options_hash):
         return self.submissions.get((sha256, options_hash))
 
+    async def get(self, submission_id):
+        for item in self.submissions.values():
+            if item.id == submission_id:
+                return item
+        return None
+
     async def has_image_reference(self, sha256):
         return any(
             item.sha256 == sha256
@@ -35,6 +41,20 @@ class FakeRepository:
     async def add(self, submission):
         key = (submission.sha256, submission.options_hash)
         return self.submissions.setdefault(key, submission)
+
+    async def set_status(self, submission_id, status):
+        item = await self.get(submission_id)
+        if item is None:
+            return False
+        item.status = status
+        return True
+
+    async def requeue_failed(self, submission_id):
+        item = await self.get(submission_id)
+        if item is None or item.status != "failed":
+            return False
+        item.status = "queued"
+        return True
 
 
 @pytest.fixture
@@ -49,11 +69,15 @@ def upload_client(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "max_upload_size", 1024 * 1024)
 
     app.dependency_overrides[get_submission_repository] = lambda: repository
+    app.dependency_overrides[get_job_enqueuer] = lambda: (
+        lambda submission_id: None
+    )
 
     try:
         yield TestClient(app), repository, tmp_path
     finally:
         app.dependency_overrides.pop(get_submission_repository, None)
+        app.dependency_overrides.pop(get_job_enqueuer, None)
 
 
 def image_bytes(image_format="PNG"):
@@ -556,3 +580,31 @@ def test_lock_directory_failure_removes_staged_file(
     assert not list(directory.glob(".upload-*.tmp"))
     assert not list(directory.glob("*.bin"))
     assert not repository.submissions
+
+
+def test_failed_enqueue_recovers_on_identical_reupload(upload_client):
+    client, repository, _ = upload_client
+    enqueued_ids = []
+    should_fail = {"value": True}
+
+    def flaky_enqueuer(submission_id):
+        if should_fail["value"]:
+            raise RuntimeError("redis temporarily down")
+        enqueued_ids.append(submission_id)
+
+    app.dependency_overrides[get_job_enqueuer] = lambda: flaky_enqueuer
+    content = image_bytes()
+
+    first = send_image(client, content)
+    assert first.status_code == 503
+    stored = next(iter(repository.submissions.values()))
+    assert stored.status == "failed"
+    assert enqueued_ids == []
+
+    should_fail["value"] = False
+    second = send_image(client, content)
+    assert second.status_code == 200
+    assert second.json()["submission_id"] == stored.id
+    assert second.json()["status"] == "queued"
+    assert stored.status == "queued"
+    assert enqueued_ids == [stored.id]

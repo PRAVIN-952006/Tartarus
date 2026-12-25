@@ -71,6 +71,29 @@ class SubmissionRepository:
         )
         return result.modified_count == 1
 
+    async def claim_for_processing(
+        self, submission_id: str, planned_analyzers: int
+    ) -> bool:
+        """Atomically transition a queued submission to running."""
+        result = await self._collection.update_one(
+            {"_id": submission_id, "status": "queued"},
+            {
+                "$set": {
+                    "status": "running",
+                    "planned_analyzers": planned_analyzers,
+                }
+            },
+        )
+        return result.modified_count == 1
+
+    async def requeue_failed(self, submission_id: str) -> bool:
+        """Atomically transition a failed submission back to queued for retry."""
+        result = await self._collection.update_one(
+            {"_id": submission_id, "status": "failed"},
+            {"$set": {"status": "queued"}},
+        )
+        return result.modified_count == 1
+
 
 class ToolResultRepository:
     """Reads and writes for analyzer results."""
