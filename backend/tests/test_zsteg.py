@@ -151,6 +151,35 @@ def test_zsteg_returns_found_for_flag_or_long_printable_and_nothing_for_short(
         assert res.meta["strong_hits"] == 0
 
 
+@pytest.mark.parametrize(
+    ("preview", "expected_status", "expected_flag"),
+    [
+        ("CTF{x}", "found", True),
+        ("CTF{ab}", "found", True),
+        ("CTF{}", "nothing", False),
+    ],
+)
+def test_zsteg_short_flags_and_empty_braces_regression(
+    tmp_path: Path,
+    preview: str,
+    expected_status: str,
+    expected_flag: bool,
+) -> None:
+    analyzer = ZstegAnalyzer()
+    ctx = _make_ctx(tmp_path)
+    proc = RunResult(
+        returncode=0,
+        stdout=f'b1,rgb,lsb,xy .. text: "{preview}"\n',
+        stderr="",
+        truncated=False,
+        timed_out=False,
+    )
+    with patch("app.analyzers.zsteg.run_tool", return_value=proc):
+        res = analyzer.run(ctx)
+        assert res.status == expected_status
+        assert res.meta["hits"][0]["has_flag"] is expected_flag
+
+
 def test_zsteg_handles_timeout_error_missing_binary_and_missing_file(tmp_path: Path) -> None:
     analyzer = ZstegAnalyzer()
 

@@ -13,7 +13,7 @@ from app.utils.runner import run_tool
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _LINE_RE = re.compile(r"^\s*(?P<channel>.+?)\s+\.\.\s+(?P<rest>.+?)\s*$")
 _KIND_RE = re.compile(r"^(?P<kind>[A-Za-z0-9_-]+):\s*(?P<preview>.*)$")
-_FLAG_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9_-]{1,24}\{[^}\r\n]{3,128}\}")
+_FLAG_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9_-]{1,24}\{[^}\r\n]{1,128}\}")
 _PRINTABLE_RUN_RE = re.compile(r"[\x20-\x7e]+")
 
 MIN_PRINTABLE_RUN = 21  # strictly more than 20 printable characters in a row
