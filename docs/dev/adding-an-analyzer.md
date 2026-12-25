@@ -164,3 +164,21 @@ cd backend
 uv run ruff check .
 uv run pytest
 ```
+
+---
+
+## 7. Bounded Concurrency and Resource Management
+
+Analyzer execution is bounded globally across concurrent uploads by `BoundedAnalyzerRunner` in `backend/app/analyzers/concurrency.py`, which wraps process-isolated `run_analyzer()`:
+
+- **Global configurable limit**: Set `ANALYZER_MAX_WORKERS` (or `settings.analyzer_max_workers`, positive integer, default `8`) or call `configure_max_concurrent_analyzers(n)`. Reconfiguration updates the shared `BoundedAnalyzerRunner` in place via a `threading.Condition` slot counter, preserving all occupied slots and waiting callers so a limit change while busy never allows extra concurrent runs.
+- **Eligibility & error isolation**: `BoundedAnalyzerRunner.run()` delegates `skip_reason()` and `supports_mime()` checks to `run_analyzer()` rather than duplicating eligibility logic. If a plugin's eligibility check raises an ordinary exception, `run_analyzer()` converts it into `AnalyzerResult(status="error", ...)` so subsequent healthy analyzers in `run_all()` still execute.
+- **Waiting callers & cancellation before execution**: Callers waiting for a slot block on the shared condition and poll `cancel_event`. If `cancel_event` is set while waiting, the caller returns `AnalyzerResult(status="skipped", summary="Cancelled before execution")` without spawning a subprocess or leaking a slot.
+- **Cancellation during execution**: When `cancel_event` is set while a child process is running, `run_analyzer()` terminates the process group (`SIGTERM` → wait → `SIGKILL` → reap) and returns `AnalyzerResult(status="skipped", ...)` only after the child process has exited.
+- **Timeouts & cleanup**: When `analyzer.timeout` expires, `_terminate_process_group()` terminates and reaps the child process group. Because slot release happens in `finally:` **after** `run_analyzer()` returns, cancellation during timeout cleanup never interrupts cleanup or releases capacity early.
+
+Run the dedicated concurrency tests from `backend/`:
+
+```bash
+uv run --locked pytest tests/test_analyzer_concurrency.py -v
+```

@@ -7,6 +7,13 @@ from app.analyzers.base import (
     BaseAnalyzer,
     normalize_mime,
 )
+from app.analyzers.concurrency import (
+    BoundedAnalyzerRunner,
+    configure_max_concurrent_analyzers,
+    get_default_runner,
+    run_analyzer_bounded,
+    run_analyzers_bounded,
+)
 from app.analyzers.registry import (
     AnalyzerRegistry,
     PlannedAnalyzer,
@@ -23,11 +30,16 @@ __all__ = [
     "AnalyzerResult",
     "AnalyzerStatus",
     "BaseAnalyzer",
+    "BoundedAnalyzerRunner",
     "PlannedAnalyzer",
+    "configure_max_concurrent_analyzers",
     "discover_analyzers",
     "get_default_registry",
+    "get_default_runner",
     "normalize_mime",
     "register_analyzer",
     "run_analyzer",
+    "run_analyzer_bounded",
+    "run_analyzers_bounded",
     "validate_analyzer_class",
 ]
