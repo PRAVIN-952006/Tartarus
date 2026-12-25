@@ -1,0 +1,679 @@
+"""RQ worker entrypoint and isolated analyzer execution engine."""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import inspect
+import json
+import logging
+import multiprocessing
+import os
+import re
+import signal
+import sys
+import tempfile
+from collections.abc import Callable, Sequence
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from time import monotonic
+from typing import Any
+
+from bson.errors import InvalidDocument
+from pydantic import BaseModel
+
+from app.config import settings
+from app.db.client import connect, disconnect, get_database
+from app.db.repository import SubmissionRepository, ToolResultRepository
+from app.models import Submission, ToolResult, ToolStatus
+from app.workers.analyzer_stub import load_stub_analyzers
+
+
+def _default_decrypt_password(encrypted: str) -> str:
+    from app.services.passwords import decrypt_password
+
+    return decrypt_password(encrypted)
+
+logger = logging.getLogger(__name__)
+
+MAX_RESULT_BYTES = 2 * 1024 * 1024
+TERMINATE_GRACE_SECONDS = 1.5
+_TOOL_NAME_RE = re.compile(r"^[a-z0-9_.-]{1,64}$")
+
+
+class _AnalyzerTerminated(BaseException):
+    """Raised inside an isolated analyzer child on SIGTERM so cleanup runs."""
+
+
+def _handle_sigterm(_signum: int, _frame: object) -> None:
+    raise _AnalyzerTerminated()
+_VALID_ANALYZER_STATUSES = frozenset({"found", "nothing", "error", "timeout", "skipped"})
+_STATUS_TO_TOOL_STATUS: dict[str, ToolStatus] = {
+    "found": "ok",
+    "nothing": "ok",
+    "error": "error",
+    "timeout": "error",
+    "skipped": "skipped",
+}
+
+
+def _serialize_result(raw: Any) -> dict[str, Any]:
+    """Normalize either a Pydantic BaseModel, dataclass, or mapping to a dict."""
+    if isinstance(raw, BaseModel):
+        return raw.model_dump(mode="json")
+    if dataclasses.is_dataclass(raw) and not isinstance(raw, type):
+        return dataclasses.asdict(raw)
+    if isinstance(raw, dict):
+        return dict(raw)
+    raise TypeError(f"Unsupported analyzer result type: {type(raw).__name__}")
+
+
+def _child_execute(analyzer: Any, context: Any, destination: str) -> None:
+    """Execute one analyzer in a dedicated process group and write bounded JSON."""
+    if os.name == "posix":
+        os.setsid()
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+    try:
+        raw_result = analyzer.run(context)
+        data = _serialize_result(raw_result)
+        payload = json.dumps(data, ensure_ascii=False, default=str)
+        if len(payload.encode("utf-8")) > MAX_RESULT_BYTES:
+            payload = json.dumps(
+                {"status": "error", "summary": "Analyzer output exceeded size limit."}
+            )
+    except _AnalyzerTerminated:
+        sys.exit(128 + signal.SIGTERM)
+    except Exception as exc:  # noqa: BLE001 - isolate arbitrary plugin crashes
+        payload = json.dumps(
+            {
+                "status": "error",
+                "summary": f"Analyzer failed unexpectedly ({type(exc).__name__}).",
+            }
+        )
+    Path(destination).write_text(payload, encoding="utf-8")
+
+
+def _process_group_alive(pgid: int) -> bool:
+    """Return True if any process in the POSIX process group still exists."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _wait_for_group_exit(
+    process: multiprocessing.Process, pgid: int, timeout: float
+) -> bool:
+    """Wait until both the child process and every descendant in its group exit."""
+    deadline = monotonic() + timeout
+    remaining = deadline - monotonic()
+    if remaining > 0 and process.is_alive():
+        process.join(timeout=remaining)
+    while True:
+        if not process.is_alive() and not _process_group_alive(pgid):
+            return True
+        if monotonic() >= deadline:
+            return False
+        time_left = min(0.05, max(0.0, deadline - monotonic()))
+        if process.is_alive():
+            process.join(timeout=time_left)
+        else:
+            import time
+
+            time.sleep(time_left)
+
+
+def _terminate_process_group(process: multiprocessing.Process) -> None:
+    """Gracefully terminate, then force-kill, the child's entire process group."""
+    pid = process.pid
+    if pid is None:
+        return
+
+    if os.name == "posix":
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            if process.is_alive():
+                process.terminate()
+
+        if _wait_for_group_exit(process, pid, TERMINATE_GRACE_SECONDS):
+            return
+
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        if process.is_alive():
+            process.kill()
+        _wait_for_group_exit(process, pid, 2.0)
+    else:
+        process.terminate()
+        process.join(timeout=TERMINATE_GRACE_SECONDS)
+        if process.is_alive():
+            process.kill()
+            process.join(timeout=2.0)
+
+
+def run_analyzer_isolated(
+    analyzer: Any,
+    context: Any,
+    timeout: float,
+) -> dict[str, Any]:
+    """Run one analyzer in a spawned subprocess with strict wall-clock timeout."""
+    if timeout <= 0:
+        return {"status": "timeout", "summary": "Global job time limit reached."}
+
+    result_dir = Path(context.result_dir)
+    result_dir.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix=".tartarus-run-", dir=result_dir) as tmp:
+        destination = Path(tmp) / "result.json"
+        ctx = multiprocessing.get_context("spawn")
+        process = ctx.Process(
+            target=_child_execute,
+            args=(analyzer, context, str(destination)),
+        )
+        try:
+            process.start()
+            process.join(timeout)
+            if process.is_alive():
+                _terminate_process_group(process)
+                return {
+                    "status": "timeout",
+                    "summary": f"Analyzer timed out after {timeout:g}s.",
+                }
+            if process.exitcode != 0 or not destination.is_file():
+                return {
+                    "status": "error",
+                    "summary": f"Analyzer crashed (exit code {process.exitcode}).",
+                }
+            if destination.stat().st_size > MAX_RESULT_BYTES:
+                return {
+                    "status": "error",
+                    "summary": "Analyzer output exceeded size limit.",
+                }
+            parsed = json.loads(destination.read_text(encoding="utf-8"))
+            if not isinstance(parsed, dict):
+                return {"status": "error", "summary": "Analyzer returned invalid data."}
+            return parsed
+        except Exception as exc:  # noqa: BLE001 - process boundary guard
+            if process.pid is not None and process.is_alive():
+                _terminate_process_group(process)
+            return {
+                "status": "error",
+                "summary": f"Analyzer execution failed ({type(exc).__name__}).",
+            }
+        finally:
+            if process.pid is not None and not process.is_alive():
+                process.close()
+
+
+def _redact_secrets(value: Any, secret: str | None) -> Any:
+    """Recursively scrub a decrypted passphrase before persisting results."""
+    if not secret:
+        return value
+    if isinstance(value, str):
+        return value.replace(secret, "[redacted]")
+    if isinstance(value, list):
+        return [_redact_secrets(item, secret) for item in value]
+    if isinstance(value, dict):
+        return {
+            _redact_secrets(k, secret): _redact_secrets(v, secret)
+            for k, v in value.items()
+        }
+    return value
+
+
+def _redact_path_segments(posix: PurePosixPath, secret: str) -> PurePosixPath:
+    """Replace occurrences of ``secret`` in every path segment with safe text."""
+    parts: list[str] = []
+    for part in posix.parts:
+        replaced = part.replace(secret, "redacted")
+        if replaced in {"", ".", ".."}:
+            replaced = "redacted"
+        parts.append(replaced)
+    return PurePosixPath(*parts)
+
+
+def _rename_secret_artifact(
+    result_dir: Path,
+    original: PurePosixPath,
+    redacted: PurePosixPath,
+) -> PurePosixPath:
+    """Rename an artifact containing a secret on disk so its link stays valid."""
+    root = result_dir.resolve()
+    src = (root / original.as_posix()).resolve()
+    if not src.is_relative_to(root) or not src.exists():
+        return redacted
+
+    candidate = redacted
+    counter = 1
+    while True:
+        dst = (root / candidate.as_posix()).resolve()
+        if not dst.is_relative_to(root):
+            return redacted
+        if not dst.exists() or dst == src:
+            break
+        stem = redacted.stem
+        suffix = "".join(redacted.suffixes)
+        base_name = stem[: -len(suffix)] if suffix and stem.endswith(suffix) else stem
+        new_name = f"{base_name}_{counter}{suffix}"
+        candidate = redacted.with_name(new_name)
+        counter += 1
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst != src:
+        src.rename(dst)
+        # Prune now-empty secret-named parent directories under result_dir.
+        parent = src.parent
+        while parent != root and parent.is_relative_to(root):
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
+    return candidate
+
+
+def _sanitize_files(
+    files: Any,
+    *,
+    result_dir: Path | None = None,
+    secret: str | None = None,
+) -> list[str]:
+    """Keep only clean relative POSIX paths inside the submission result folder.
+
+    When ``secret`` appears in an artifact path, the file is renamed on disk
+    under ``result_dir`` and the redacted relative path is returned so links
+    remain valid without leaking the passphrase.
+    """
+    if not isinstance(files, list):
+        return []
+    safe: list[str] = []
+    for raw in files:
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip()
+        if not cleaned or PureWindowsPath(cleaned).drive:
+            continue
+        posix = PurePosixPath(cleaned.replace("\\", "/"))
+        if not posix.is_absolute() and ".." not in posix.parts and posix.parts:
+            rel_str = posix.as_posix()
+            if secret and secret in rel_str:
+                redacted = _redact_path_segments(posix, secret)
+                if result_dir is not None:
+                    redacted = _rename_secret_artifact(result_dir, posix, redacted)
+                safe.append(redacted.as_posix())
+            else:
+                safe.append(rel_str)
+    return safe
+
+
+def _build_context(
+    context_factory: Callable[..., Any],
+    *,
+    file_path: Path,
+    result_dir: Path,
+    mime: str,
+    deep: bool,
+    password: str | None,
+    submission_id: str,
+) -> Any:
+    """Instantiate AnalyzerContext across minor field-name differences in #159."""
+    params = inspect.signature(context_factory).parameters
+    kwargs: dict[str, Any] = {
+        "mime": mime,
+        "deep": deep,
+        "password": password,
+    }
+    if "file_path" in params:
+        kwargs["file_path"] = file_path
+    elif "image_path" in params:
+        kwargs["image_path"] = file_path
+    elif "path" in params:
+        kwargs["path"] = file_path
+    if "result_dir" in params:
+        kwargs["result_dir"] = result_dir
+    if "submission_id" in params:
+        kwargs["submission_id"] = submission_id
+    return context_factory(**kwargs)
+
+
+def _check_skip_reason(analyzer: Any, context: Any) -> str | None:
+    """Check whether an analyzer should be skipped without invoking ``run``."""
+    skip_fn = getattr(analyzer, "skip_reason", None)
+    if callable(skip_fn):
+        return skip_fn(context)
+    supported = getattr(analyzer, "supported_mimes", ())
+    if supported:
+        mime = str(getattr(context, "mime", "")).split(";", 1)[0].strip().lower()
+        mime_group = f"{mime.split('/', 1)[0]}/*" if "/" in mime else ""
+        accepted = {str(m).strip().lower() for m in supported}
+        if not ({mime, mime_group, "*/*"} & accepted):
+            return f"Unsupported MIME type: {mime}"
+    if getattr(analyzer, "deep_only", False) and not getattr(context, "deep", False):
+        return "Requires deep analysis mode"
+    if getattr(analyzer, "needs_password", False) and not getattr(
+        context, "password", None
+    ):
+        return "Requires a passphrase"
+    return None
+
+
+def _to_tool_result(
+    *,
+    submission_id: str,
+    tool_name: str,
+    payload: dict[str, Any],
+    duration_ms: int,
+    password: str | None,
+    result_dir: Path | None = None,
+) -> ToolResult:
+    """Convert raw analyzer output into a validated, password-redacted ToolResult."""
+    raw_status = str(payload.get("status", "error"))
+    analyzer_status = (
+        raw_status if raw_status in _VALID_ANALYZER_STATUSES else "error"
+    )
+    tool_status = _STATUS_TO_TOOL_STATUS[analyzer_status]
+
+    raw_summary = _redact_secrets(payload.get("summary"), password)
+    if not isinstance(raw_summary, str) or not raw_summary.strip():
+        summary = "Analyzer completed." if tool_status == "ok" else "Analyzer failed."
+    else:
+        summary = raw_summary.strip()[:500]
+
+    text_output = _redact_secrets(payload.get("output", ""), password)
+    meta = _redact_secrets(payload.get("meta", {}), password)
+
+    return ToolResult(
+        submission_id=submission_id,
+        tool=tool_name,
+        status=tool_status,
+        summary=summary,
+        output={
+            "analyzer_status": analyzer_status,
+            "text": text_output if isinstance(text_output, str) else "",
+            "meta": meta if isinstance(meta, dict) else {},
+        },
+        files=_sanitize_files(
+            payload.get("files", []),
+            result_dir=result_dir,
+            secret=password,
+        ),
+        duration_ms=max(0, duration_ms),
+    )
+
+
+def load_analyzers() -> tuple[Callable[..., Any], Sequence[Any]]:
+    """Load registered analyzers from #159, falling back to the stub if unmerged."""
+    try:
+        from app.analyzers.base import AnalyzerContext
+        from app.analyzers.registry import discover_analyzers
+    except ModuleNotFoundError as exc:
+        if exc.name not in {
+            "app.analyzers",
+            "app.analyzers.base",
+            "app.analyzers.registry",
+        }:
+            raise
+        return load_stub_analyzers()
+
+    discovered = discover_analyzers()
+    if isinstance(discovered, dict):
+        analyzers = tuple(
+            cls() if isinstance(cls, type) else cls
+            for _, cls in sorted(discovered.items())
+        )
+    else:
+        analyzers = tuple(
+            cls() if isinstance(cls, type) else cls for cls in discovered
+        )
+    return AnalyzerContext, analyzers
+
+
+def _resolve_results_root(upload_dir: Path) -> Path:
+    if settings.results_dir:
+        return Path(settings.results_dir)
+    return upload_dir / "results"
+
+
+async def process_submission(
+    submission_id: str,
+    submissions: SubmissionRepository,
+    tools: ToolResultRepository,
+    *,
+    context_factory: Callable[..., Any] | None = None,
+    analyzers: Sequence[Any] | None = None,
+    upload_dir: Path | None = None,
+    results_root: Path | None = None,
+    runner: Callable[[Any, Any, float], dict[str, Any]] = run_analyzer_isolated,
+    global_time_limit: float | None = None,
+    password_decryptor: Callable[[str], str] = _default_decrypt_password,
+) -> Submission | None:
+    """Claim a queued submission, run all analyzers safely, and persist each result."""
+    submission = await submissions.get(submission_id)
+    if submission is None:
+        logger.warning("Submission %s not found; skipping job", submission_id)
+        return None
+
+    if submission.status != "queued":
+        logger.info(
+            "Submission %s already claimed or not queued (status=%s)",
+            submission.id,
+            submission.status,
+        )
+        return submission
+
+    if context_factory is None or analyzers is None:
+        try:
+            loaded_factory, loaded_analyzers = load_analyzers()
+        except Exception:
+            logger.exception(
+                "Analyzer discovery failed for submission %s", submission.id
+            )
+            await submissions.set_status(submission.id, "failed")
+            raise
+        context_factory = context_factory or loaded_factory
+        analyzers = loaded_analyzers if analyzers is None else analyzers
+
+    valid_analyzers = [
+        a
+        for a in analyzers
+        if isinstance(getattr(a, "name", None), str)
+        and _TOOL_NAME_RE.fullmatch(a.name)
+    ]
+
+    claimed = await submissions.claim_for_processing(
+        submission.id, len(valid_analyzers)
+    )
+    if not claimed:
+        logger.info(
+            "Submission %s already claimed or not queued (status=%s)",
+            submission.id,
+            submission.status,
+        )
+        return submission
+
+    try:
+        resolved_upload_dir = (
+            upload_dir if upload_dir is not None else Path(settings.upload_dir)
+        )
+        image_path = resolved_upload_dir / f"{submission.sha256}.bin"
+        if not image_path.is_file():
+            logger.error("Uploaded file missing for submission %s", submission.id)
+            await submissions.set_status(submission.id, "failed")
+            return await submissions.get(submission.id)
+
+        password: str | None = None
+        if submission.encrypted_password:
+            try:
+                password = password_decryptor(submission.encrypted_password)
+            except Exception as exc:  # noqa: BLE001
+                logger.error(
+                    "Failed to decrypt passphrase for submission %s (%s)",
+                    submission.id,
+                    type(exc).__name__,
+                )
+                await submissions.set_status(submission.id, "failed")
+                return await submissions.get(submission.id)
+
+        resolved_results_root = (
+            results_root
+            if results_root is not None
+            else _resolve_results_root(resolved_upload_dir)
+        )
+        submission_result_dir = resolved_results_root / submission.id
+        submission_result_dir.mkdir(parents=True, exist_ok=True)
+
+        deep = bool(submission.options.get("deep", False))
+        context = _build_context(
+            context_factory,
+            file_path=image_path,
+            result_dir=submission_result_dir,
+            mime=submission.mime,
+            deep=deep,
+            password=password,
+            submission_id=submission.id,
+        )
+
+        existing_tools = {
+            r.tool for r in await tools.list_for_submission(submission.id)
+        }
+
+        soft_limit = (
+            global_time_limit
+            if global_time_limit is not None
+            else max(1.0, float(settings.job_timeout_seconds - 15))
+        )
+        deadline = monotonic() + soft_limit
+
+        for analyzer in valid_analyzers:
+            if analyzer.name in existing_tools:
+                continue
+            started = monotonic()
+            skip_failed = False
+            reason: str | None = None
+            try:
+                reason = _check_skip_reason(analyzer, context)
+            except Exception as exc:  # noqa: BLE001 - isolate buggy skip_reason()
+                logger.error(
+                    "skip_reason() failed for %s on submission %s (%s)",
+                    analyzer.name,
+                    submission.id,
+                    type(exc).__name__,
+                )
+                payload: dict[str, Any] = {
+                    "status": "error",
+                    "summary": f"Analyzer skip check failed ({type(exc).__name__}).",
+                }
+                duration_ms = int((monotonic() - started) * 1000)
+                skip_failed = True
+
+            if not skip_failed:
+                if reason is not None:
+                    payload = {"status": "skipped", "summary": reason}
+                    duration_ms = 0
+                else:
+                    remaining = deadline - monotonic()
+                    per_tool_timeout = float(
+                        getattr(
+                            analyzer, "timeout", settings.default_tool_timeout_seconds
+                        )
+                    )
+                    effective_timeout = min(per_tool_timeout, remaining)
+                    if effective_timeout <= 0:
+                        payload = {
+                            "status": "timeout",
+                            "summary": "Global job time limit reached.",
+                        }
+                        duration_ms = 0
+                    else:
+                        try:
+                            payload = await asyncio.to_thread(
+                                runner, analyzer, context, effective_timeout
+                            )
+                        except Exception as exc:  # noqa: BLE001 - never let one tool kill the job
+                            logger.error(
+                                "Runner failed for %s on submission %s (%s)",
+                                analyzer.name,
+                                submission.id,
+                                type(exc).__name__,
+                            )
+                            payload = {
+                                "status": "error",
+                                "summary": f"Analyzer failed unexpectedly ({type(exc).__name__}).",
+                            }
+                        duration_ms = int((monotonic() - started) * 1000)
+
+            try:
+                tool_result = _to_tool_result(
+                    submission_id=submission.id,
+                    tool_name=analyzer.name,
+                    payload=payload,
+                    duration_ms=duration_ms,
+                    password=password,
+                    result_dir=submission_result_dir,
+                )
+            except Exception as exc:  # noqa: BLE001 - isolate malformed output validation
+                logger.error(
+                    "Invalid result from %s on submission %s (%s)",
+                    analyzer.name,
+                    submission.id,
+                    type(exc).__name__,
+                )
+                tool_result = ToolResult(
+                    submission_id=submission.id,
+                    tool=analyzer.name,
+                    status="error",
+                    summary=f"Analyzer returned invalid result ({type(exc).__name__}).",
+                    output={"analyzer_status": "error", "text": "", "meta": {}},
+                    files=[],
+                    duration_ms=max(0, duration_ms),
+                )
+            try:
+                await tools.add(tool_result)
+            except (InvalidDocument, OverflowError, UnicodeEncodeError) as exc:
+                logger.error(
+                    "Could not serialize result for %s on submission %s (%s)",
+                    analyzer.name,
+                    submission.id,
+                    type(exc).__name__,
+                )
+                fallback = ToolResult(
+                    submission_id=submission.id,
+                    tool=analyzer.name,
+                    status="error",
+                    summary="Could not serialize analyzer result.",
+                    output={"analyzer_status": "error", "text": "", "meta": {}},
+                    files=[],
+                    duration_ms=max(0, duration_ms),
+                )
+                await tools.add(fallback)
+
+        await submissions.set_status(submission.id, "completed")
+    except Exception:
+        logger.exception("Fatal error while processing submission %s", submission.id)
+        await submissions.set_status(submission.id, "failed")
+        raise
+
+    return await submissions.get(submission.id)
+
+
+async def _run_job_async(submission_id: str) -> None:
+    await connect()
+    try:
+        db = get_database()
+        await process_submission(
+            submission_id,
+            SubmissionRepository(db),
+            ToolResultRepository(db),
+        )
+    finally:
+        await disconnect()
+
+
+def analyze_submission(submission_id: str) -> None:
+    """RQ worker entrypoint invoked by ``rq worker default``."""
+    asyncio.run(_run_job_async(submission_id))
