@@ -131,6 +131,14 @@ def validate_analyzer_class(cls: type[BaseAnalyzer]) -> None:
         raise ValueError(f"{cls.__name__}: timeout must be a finite positive number")
 
 
+class _AnalyzerMetadataValueError(ValueError):
+    """Invalid analyzer metadata detected during import."""
+
+
+class _AnalyzerMetadataTypeError(TypeError):
+    """Invalid analyzer metadata type detected during import."""
+
+
 def register_analyzer(cls: type[BaseAnalyzer]) -> type[BaseAnalyzer]:
     """Validate and mark a :class:`BaseAnalyzer` subclass for plugin discovery.
 
@@ -139,7 +147,13 @@ def register_analyzer(cls: type[BaseAnalyzer]) -> type[BaseAnalyzer]:
     ``app/analyzers/``, but decorating a class gives immediate import-time
     validation and clearly signals plugin intent.
     """
-    validate_analyzer_class(cls)
+    try:
+        validate_analyzer_class(cls)
+    except ValueError as exc:
+        raise _AnalyzerMetadataValueError(str(exc)) from exc
+    except TypeError as exc:
+        raise _AnalyzerMetadataTypeError(str(exc)) from exc
+
     cls._tartarus_registered = True  # type: ignore[attr-defined]
     return cls
 
@@ -181,7 +195,19 @@ class AnalyzerRegistry:
             ):
                 continue
 
-            module = import_module(f"{package_name}.{module_info.name}")
+            module_name = f"{package_name}.{module_info.name}"
+
+            try:
+                module = import_module(module_name)
+            except (_AnalyzerMetadataValueError, _AnalyzerMetadataTypeError):
+                raise
+            except Exception as exc:  # noqa: BLE001 - isolate broken plugins
+                logger.warning(
+                    "Skipping analyzer module %s: %s",
+                    module_name,
+                    type(exc).__name__,
+                )
+                continue
             # Deduplicate aliases inside the same module with a set.
             module_classes = {
                 candidate
