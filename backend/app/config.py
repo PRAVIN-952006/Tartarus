@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     upload_dir: str = "uploads"
     results_dir: str | None = None
     max_upload_size: int = Field(default=20 * 1024 * 1024, gt=0)
+    analyzer_max_workers: int = Field(default=8, gt=0)
     redis_url: str = Field(
         default="redis://localhost:6379/0",
         validation_alias=AliasChoices("REDIS_URL", "redis_url"),
