@@ -39,10 +39,6 @@ async def get_submission_status(
     if submission is None:
         raise HTTPException(status_code=404, detail="Submission not found")
 
-    results = await tools.list_for_submission(submission_id)
-    finished_tools = len({result.tool for result in results})
-    total_tools = max(submission.planned_analyzers, finished_tools)
-
     expires_at = submission.expires_at
     if expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=UTC)
@@ -51,10 +47,14 @@ async def get_submission_status(
             submission_id=submission.id,
             status="expired",
             progress=0,
-            completed_tools=finished_tools,
-            total_tools=total_tools,
-            results=results,
+            completed_tools=0,
+            total_tools=0,
+            results=[],
         )
+
+    results = await tools.list_for_submission(submission_id)
+    finished_tools = len({result.tool for result in results})
+    total_tools = max(submission.planned_analyzers, finished_tools)
 
     if submission.status == "completed":
         return SubmissionStatusResponse(

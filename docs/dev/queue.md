@@ -10,11 +10,13 @@ This note explains how Tartarus runs image analysis asynchronously in Redis Queu
    - Deduplicated uploads (identical `sha256` + `options_hash`) return the existing submission without re-enqueueing duplicate jobs.
    - If Redis is unreachable during enqueue, the new submission is marked `"failed"` and the API returns `503` so jobs are never silently stranded in `"queued"`. A subsequent identical re-upload atomically transitions `failed → queued` and retries enqueueing.
 2. **Worker (`rq worker --url "$REDIS_URL" default`)** executes `analyze_submission(submission_id)`:
-   - Loads registered analyzers from `app.analyzers` (with a minimal stub fallback in `app/workers/analyzer_stub.py` until `#159` merges).
+   - Loads registered analyzers via `app.analyzers.registry.discover_analyzers()` (with a minimal stub fallback in `app/workers/analyzer_stub.py` if the registry module is unavailable).
    - Atomically claims the submission (`queued → running`) and records `planned_analyzers` via `SubmissionRepository.claim_for_processing()`. This guarantees idempotency if a job is ever redelivered.
-   - Runs each analyzer sequentially in an isolated child process, writing each `ToolResult` to MongoDB immediately as it finishes.
+   - Skips any analyzer whose `ToolResult` is already persisted for `submission_id`, so retrying a partially failed submission resumes cleanly without inserting duplicate tool results.
+   - Runs each remaining analyzer sequentially in an isolated child process, writing each `ToolResult` to MongoDB immediately as it finishes.
    - Marks the submission `"completed"` when all analyzers have been processed (or `"failed"` if setup, file lookup, or passphrase decryption fails).
 3. **Polling (`GET /api/submissions/{id}`)** reads the `Submission` and all persisted `ToolResult` documents:
+   - Checks both `status == "expired"` and `expires_at <= now` **before** fetching tool results, returning `status: "expired"` with `results: []` so expired data is never exposed.
    - Maps internal `"completed"` to `"done"` with `progress: 100`.
    - While `"running"`, computes `progress = min(99, 100 * completed_tools // planned_analyzers)` so the bar only reaches `100` once the submission itself transitions to `"done"`.
    - Returns every finished `ToolResult` incrementally so the frontend can stream cards in as tools finish.

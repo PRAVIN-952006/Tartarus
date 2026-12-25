@@ -538,6 +538,10 @@ async def process_submission(
             submission_id=submission.id,
         )
 
+        existing_tools = {
+            r.tool for r in await tools.list_for_submission(submission.id)
+        }
+
         soft_limit = (
             global_time_limit
             if global_time_limit is not None
@@ -546,6 +550,8 @@ async def process_submission(
         deadline = monotonic() + soft_limit
 
         for analyzer in valid_analyzers:
+            if analyzer.name in existing_tools:
+                continue
             started = monotonic()
             skip_failed = False
             reason: str | None = None
@@ -601,14 +607,31 @@ async def process_submission(
                             }
                         duration_ms = int((monotonic() - started) * 1000)
 
-            tool_result = _to_tool_result(
-                submission_id=submission.id,
-                tool_name=analyzer.name,
-                payload=payload,
-                duration_ms=duration_ms,
-                password=password,
-                result_dir=submission_result_dir,
-            )
+            try:
+                tool_result = _to_tool_result(
+                    submission_id=submission.id,
+                    tool_name=analyzer.name,
+                    payload=payload,
+                    duration_ms=duration_ms,
+                    password=password,
+                    result_dir=submission_result_dir,
+                )
+            except Exception as exc:  # noqa: BLE001 - isolate malformed output validation
+                logger.error(
+                    "Invalid result from %s on submission %s (%s)",
+                    analyzer.name,
+                    submission.id,
+                    type(exc).__name__,
+                )
+                tool_result = ToolResult(
+                    submission_id=submission.id,
+                    tool=analyzer.name,
+                    status="error",
+                    summary=f"Analyzer returned invalid result ({type(exc).__name__}).",
+                    output={"analyzer_status": "error", "text": "", "meta": {}},
+                    files=[],
+                    duration_ms=max(0, duration_ms),
+                )
             try:
                 await tools.add(tool_result)
             except (InvalidDocument, OverflowError, UnicodeEncodeError) as exc:

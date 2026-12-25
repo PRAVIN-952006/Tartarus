@@ -825,9 +825,89 @@ def test_get_submission_status_api_states_and_progress(tmp_path: Path) -> None:
     assert r3.json()["status"] == "done"
     assert r3.json()["progress"] == 100
 
-    # Past expires_at -> mapped to "expired" and 0% before TTL reaper deletes doc
+    # Past expires_at -> mapped to "expired" and hides results before TTL reaper deletes doc
     sub.expires_at = datetime.now(UTC) - timedelta(seconds=1)
     r4 = client.get("/api/submissions/sub-api")
     assert r4.status_code == 200
-    assert r4.json()["status"] == "expired"
-    assert r4.json()["progress"] == 0
+    body4 = r4.json()
+    assert body4["status"] == "expired"
+    assert body4["progress"] == 0
+    assert body4["completed_tools"] == 0
+    assert body4["total_tools"] == 0
+    assert body4["results"] == []
+
+
+def test_process_submission_runs_merged_file_size_analyzer_end_to_end(
+    tmp_path: Path,
+) -> None:
+    sub = _make_submission(tmp_path, submission_id="sub-merged-e2e")
+    sub_repo = InMemorySubmissionRepo([sub])
+    tool_repo = InMemoryToolResultRepo()
+
+    # Uses default load_analyzers() -> real app.analyzers.registry.discover_analyzers()
+    # and default run_analyzer_isolated() subprocess execution.
+    result_sub = asyncio.run(
+        process_submission(
+            sub.id,
+            sub_repo,
+            tool_repo,
+            upload_dir=tmp_path,
+            results_root=tmp_path / "results_e2e",
+        )
+    )
+
+    assert result_sub is not None
+    assert result_sub.status == "completed"
+    assert sub_repo.status_history == ["running", "completed"]
+    by_tool = {r.tool: r for r in tool_repo.results}
+    assert "file_size" in by_tool
+    assert by_tool["file_size"].status == "ok"
+    assert "72" in by_tool["file_size"].summary
+    assert by_tool["file_size"].output["meta"]["size_bytes"] == 72
+
+
+def test_process_submission_retry_skips_completed_tools_without_duplicates(
+    tmp_path: Path,
+) -> None:
+    sub = _make_submission(tmp_path, submission_id="sub-partial-retry", status="failed")
+    sub_repo = InMemorySubmissionRepo([sub])
+    tool_repo = InMemoryToolResultRepo()
+
+    # Simulate one tool already persisted before a prior failure.
+    tool_repo.results.append(
+        ToolResult(
+            submission_id=sub.id,
+            tool="fast_ok",
+            status="ok",
+            summary="Already finished",
+            output={"analyzer_status": "nothing", "text": "", "meta": {}},
+            files=[],
+            duration_ms=5,
+        )
+    )
+
+    executed: list[str] = []
+
+    def _tracking_runner(analyzer: Any, ctx: Any, timeout: float) -> dict[str, Any]:
+        executed.append(analyzer.name)
+        return _in_process_runner(analyzer, ctx, timeout)
+
+    assert asyncio.run(sub_repo.requeue_failed(sub.id)) is True
+    result_sub = asyncio.run(
+        process_submission(
+            sub.id,
+            sub_repo,
+            tool_repo,
+            context_factory=StubAnalyzerContext,
+            analyzers=[_FastOkAnalyzer(name="fast_ok"), _FastOkAnalyzer(name="second_tool")],
+            upload_dir=tmp_path,
+            results_root=tmp_path / "results_retry",
+            runner=_tracking_runner,
+        )
+    )
+
+    assert result_sub is not None
+    assert result_sub.status == "completed"
+    assert executed == ["second_tool"]
+    assert [r.tool for r in tool_repo.results] == ["fast_ok", "second_tool"]
+
