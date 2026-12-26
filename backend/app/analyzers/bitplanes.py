@@ -692,7 +692,10 @@ class StagingWorkspace:
             raise
 
     def cleanup(self) -> None:
-        """Remove the staging directory and any replaced backup."""
+        """Remove the staging directory unless it holds the only surviving backup."""
+        if self.backup_dir.exists() and not self.final_dir.exists():
+            shutil.rmtree(self.staged_dir, ignore_errors=True)
+            return
         shutil.rmtree(self.stage_root, ignore_errors=True)
 
 

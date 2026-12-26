@@ -374,6 +374,47 @@ def test_orphan_recovery_preserves_backup_when_restore_rename_fails(
     assert (tmp_path / "bitplanes" / "only_copy.png").read_bytes() == b"MUST_SURVIVE"
 
 
+def test_commit_and_rollback_double_rename_failure_preserves_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    res_dir = tmp_path / "double_fail"
+    prev_dir = res_dir / "bitplanes"
+    prev_dir.mkdir(parents=True)
+    (prev_dir / "original.png").write_bytes(b"ORIGINAL_DATA")
+
+    ws = StagingWorkspace(res_dir)
+    staged_dir = ws.prepare()
+    (staged_dir / "new.png").write_bytes(b"NEW_DATA")
+
+    real_rename = Path.rename
+
+    def _fail_publish_and_rollback(self: Path, target: Path) -> Path:
+        if self in (ws.staged_dir, ws.backup_dir) and target == ws.final_dir:
+            raise OSError("Simulated publish and rollback rename failure")
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", _fail_publish_and_rollback)
+
+    with pytest.raises(OSError):
+        try:
+            ws.commit()
+        finally:
+            ws.cleanup()
+
+    # Backup must survive cleanup() when both publish and rollback renames fail.
+    assert not ws.final_dir.exists()
+    assert not ws.staged_dir.exists()
+    assert ws.stage_root.exists()
+    assert (ws.backup_dir / "original.png").read_bytes() == b"ORIGINAL_DATA"
+
+    # Once rename succeeds again, orphan recovery restores the backup cleanly.
+    monkeypatch.undo()
+    cleaned = StagingWorkspace.recover_orphans(res_dir)
+    assert cleaned == 1
+    assert not ws.stage_root.exists()
+    assert (ws.final_dir / "original.png").read_bytes() == b"ORIGINAL_DATA"
+
+
 def test_repo_lsb_sample_end_to_end(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[2]
     sample_path = repo_root / "samples" / "lsb" / "PRAVIN-952006.png"
