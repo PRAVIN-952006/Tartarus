@@ -342,6 +342,38 @@ def test_orphan_recovery_restores_backup_if_sigkill_hit_mid_swap(tmp_path: Path)
     assert (tmp_path / "bitplanes" / "restored.png").read_bytes() == b"SAVED"
 
 
+def test_orphan_recovery_preserves_backup_when_restore_rename_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dead_stage = tmp_path / ".bp-work-999999-cafebabe"
+    backup = dead_stage / "previous_bitplanes"
+    backup.mkdir(parents=True)
+    (backup / "only_copy.png").write_bytes(b"MUST_SURVIVE")
+
+    real_rename = Path.rename
+
+    def _failing_rename(self: Path, target: Path) -> Path:
+        if self == backup:
+            raise OSError("Simulated cross-device / permission rename failure")
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", _failing_rename)
+
+    # First attempt fails: backup directory must survive and not be counted as cleaned.
+    cleaned = StagingWorkspace.recover_orphans(tmp_path)
+    assert cleaned == 0
+    assert dead_stage.exists()
+    assert (backup / "only_copy.png").read_bytes() == b"MUST_SURVIVE"
+    assert not (tmp_path / "bitplanes").exists()
+
+    # Once the rename error clears, a subsequent retry restores the backup cleanly.
+    monkeypatch.undo()
+    cleaned_retry = StagingWorkspace.recover_orphans(tmp_path)
+    assert cleaned_retry == 1
+    assert not dead_stage.exists()
+    assert (tmp_path / "bitplanes" / "only_copy.png").read_bytes() == b"MUST_SURVIVE"
+
+
 def test_repo_lsb_sample_end_to_end(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[2]
     sample_path = repo_root / "samples" / "lsb" / "PRAVIN-952006.png"

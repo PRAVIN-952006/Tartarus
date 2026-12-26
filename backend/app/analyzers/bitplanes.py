@@ -663,7 +663,8 @@ class StagingWorkspace:
                 try:
                     orphaned_backup.rename(final_dir)
                 except OSError:
-                    pass
+                    # Keep the directory holding the only backup intact for a later retry.
+                    continue
             shutil.rmtree(entry, ignore_errors=True)
             cleaned += 1
 
