@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from redis import Redis
-from rq import Queue
+from rq import Callback, Queue
 from rq.job import Job
 
 from app.config import settings
 
 DEFAULT_QUEUE = "default"
 JOB_ENTRY_POINT = "app.workers.analysis.analyze_submission"
+FAILURE_CALLBACK = "app.workers.analysis.handle_job_failure"
 
 
 def enqueue_submission(
@@ -26,6 +27,7 @@ def enqueue_submission(
     """
     timeout = job_timeout if job_timeout is not None else settings.job_timeout_seconds
     job_id = f"analyze-{submission_id}"
+    failure_callback = Callback(FAILURE_CALLBACK)
 
     if queue is not None:
         return queue.enqueue_call(
@@ -33,6 +35,7 @@ def enqueue_submission(
             args=(submission_id,),
             job_id=job_id,
             timeout=timeout,
+            on_failure=failure_callback,
         )
 
     connection = Redis.from_url(
@@ -47,6 +50,7 @@ def enqueue_submission(
             args=(submission_id,),
             job_id=job_id,
             timeout=timeout,
+            on_failure=failure_callback,
         )
     finally:
         connection.close()
