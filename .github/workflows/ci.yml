@@ -18,6 +18,16 @@ jobs:
     name: Backend (ruff + pytest)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
     defaults:
       run:
         working-directory: backend
@@ -60,6 +70,9 @@ jobs:
         run: uv run --locked ruff check .
 
       - name: Run tests
+        env:
+          REDIS_URL: redis://localhost:6379/0
+          TARTARUS_REQUIRE_REDIS_TESTS: "1"
         run: uv run --locked pytest
 
   frontend:
