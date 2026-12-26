@@ -26,13 +26,14 @@ import shutil
 import struct
 import threading
 import warnings
+import weakref
 import zlib
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISREG
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, ClassVar
 
 import numpy as np
 from PIL import Image, UnidentifiedImageError
@@ -616,16 +617,43 @@ def _pid_is_alive(pid: int) -> bool:
     return True
 
 
+class _DirLock:
+    """Weak-referenceable wrapper around ``threading.RLock``."""
+
+    __slots__ = ("__weakref__", "lock")
+
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+
+
 class StagingWorkspace:
     """Crash-safe staging directory with atomic swap and ``SIGKILL`` recovery.
 
     Writes go into ``<result_dir>/.bp-work-<pid>-<nonce>/bitplanes`` so any
     existing ``<result_dir>/bitplanes`` remains completely untouched until
-    :meth:`commit`. If a previous worker was killed with ``SIGKILL`` (where
-    Python ``finally`` blocks cannot run), :meth:`recover_orphans` automatically
-    restores any mid-swap backup and sweeps the dead staging directory on the
-    next run.
+    :meth:`commit`. Active staging directories in the current process are
+    tracked in a thread-safe registry and per-directory operations
+    (``prepare``, ``commit``, ``cleanup``, and ``recover_orphans``) are
+    serialized per ``result_dir`` so concurrent workspaces in the same
+    process never delete each other's active staging directories or race on
+    the atomic swap.
     """
+
+    _registry_lock: ClassVar[threading.Lock] = threading.Lock()
+    _active_stage_roots: ClassVar[set[Path]] = set()
+    _dir_locks: ClassVar[weakref.WeakValueDictionary[Path, _DirLock]] = (
+        weakref.WeakValueDictionary()
+    )
+
+    @classmethod
+    def _lock_for(cls, result_dir: Path) -> _DirLock:
+        key = result_dir.resolve()
+        with cls._registry_lock:
+            holder = cls._dir_locks.get(key)
+            if holder is None:
+                holder = _DirLock()
+                cls._dir_locks[key] = holder
+            return holder
 
     def __init__(self, result_dir: Path) -> None:
         self.result_dir = result_dir
@@ -633,70 +661,101 @@ class StagingWorkspace:
         self.stage_root = result_dir / f"{_STAGE_PREFIX}{os.getpid()}-{secrets.token_hex(6)}"
         self.staged_dir = self.stage_root / "bitplanes"
         self.backup_dir = self.stage_root / "previous_bitplanes"
+        self._active_key: Path | None = None
 
-    @staticmethod
-    def recover_orphans(result_dir: Path) -> int:
+    @classmethod
+    def recover_orphans(cls, result_dir: Path) -> int:
         """Sweep dead ``.bp-work-*`` directories left behind by ``SIGKILL``.
 
-        If a dead staging dir contains ``previous_bitplanes`` while
-        ``result_dir/bitplanes`` is missing (crash during the rename window),
-        the backup is restored before the staging dir is removed.
+        Skips any staging directory belonging to an active workspace in the
+        current process or a live external PID. If an orphaned staging dir
+        contains ``previous_bitplanes`` while ``result_dir/bitplanes`` is
+        missing, the backup is restored before the staging dir is removed.
         """
-        if not result_dir.exists():
-            return 0
-        final_dir = result_dir / "bitplanes"
-        current_pid = os.getpid()
-        cleaned = 0
+        holder = cls._lock_for(result_dir)
+        with holder.lock:
+            if not result_dir.exists():
+                return 0
+            final_dir = result_dir / "bitplanes"
+            current_pid = os.getpid()
+            cleaned = 0
 
-        for entry in list(result_dir.iterdir()):
-            if not entry.is_dir():
-                continue
-            match = _STAGE_NAME_RE.match(entry.name)
-            if match is None:
-                continue
-            owner_pid = int(match.group(1))
-            if owner_pid != current_pid and _pid_is_alive(owner_pid):
-                continue
+            with cls._registry_lock:
+                active_roots = frozenset(cls._active_stage_roots)
 
-            orphaned_backup = entry / "previous_bitplanes"
-            if orphaned_backup.exists() and not final_dir.exists():
-                try:
-                    orphaned_backup.rename(final_dir)
-                except OSError:
-                    # Keep the directory holding the only backup intact for a later retry.
+            for entry in list(result_dir.iterdir()):
+                if entry.is_symlink() or not entry.is_dir():
                     continue
-            shutil.rmtree(entry, ignore_errors=True)
-            cleaned += 1
+                match = _STAGE_NAME_RE.match(entry.name)
+                if match is None:
+                    continue
+                if entry.resolve() in active_roots:
+                    continue
+                owner_pid = int(match.group(1))
+                if owner_pid != current_pid and _pid_is_alive(owner_pid):
+                    continue
 
-        return cleaned
+                orphaned_backup = entry / "previous_bitplanes"
+                if orphaned_backup.exists() and not final_dir.exists():
+                    try:
+                        orphaned_backup.rename(final_dir)
+                    except OSError:
+                        # Keep the directory holding the only backup intact for a later retry.
+                        continue
+                shutil.rmtree(entry, ignore_errors=True)
+                cleaned += 1
+
+            return cleaned
 
     def prepare(self) -> Path:
         """Create the staging directory and return its ``bitplanes`` path."""
-        self.result_dir.mkdir(parents=True, exist_ok=True)
-        self.recover_orphans(self.result_dir)
-        self.staged_dir.mkdir(parents=True, exist_ok=False)
-        return self.staged_dir
+        holder = self._lock_for(self.result_dir)
+        with holder.lock:
+            if self._active_key is not None:
+                raise RuntimeError("StagingWorkspace is already prepared")
+            self.result_dir.mkdir(parents=True, exist_ok=True)
+            self.recover_orphans(self.result_dir)
+            resolved = self.stage_root.resolve()
+            with self._registry_lock:
+                self._active_stage_roots.add(resolved)
+                self._active_key = resolved
+            try:
+                self.staged_dir.mkdir(parents=True, exist_ok=False)
+            except BaseException:
+                with self._registry_lock:
+                    self._active_stage_roots.discard(resolved)
+                    self._active_key = None
+                raise
+            return self.staged_dir
 
     def commit(self) -> None:
         """Atomically replace ``result_dir/bitplanes`` with the staged output."""
-        if not self.final_dir.exists():
-            self.staged_dir.rename(self.final_dir)
-            return
+        holder = self._lock_for(self.result_dir)
+        with holder.lock:
+            if not self.final_dir.exists():
+                self.staged_dir.rename(self.final_dir)
+                return
 
-        self.final_dir.rename(self.backup_dir)
-        try:
-            self.staged_dir.rename(self.final_dir)
-        except BaseException:
-            if self.backup_dir.exists() and not self.final_dir.exists():
-                self.backup_dir.rename(self.final_dir)
-            raise
+            self.final_dir.rename(self.backup_dir)
+            try:
+                self.staged_dir.rename(self.final_dir)
+            except BaseException:
+                if self.backup_dir.exists() and not self.final_dir.exists():
+                    self.backup_dir.rename(self.final_dir)
+                raise
 
     def cleanup(self) -> None:
         """Remove the staging directory unless it holds the only surviving backup."""
-        if self.backup_dir.exists() and not self.final_dir.exists():
-            shutil.rmtree(self.staged_dir, ignore_errors=True)
-            return
-        shutil.rmtree(self.stage_root, ignore_errors=True)
+        holder = self._lock_for(self.result_dir)
+        with holder.lock:
+            with self._registry_lock:
+                key = self._active_key or self.stage_root.resolve()
+                self._active_stage_roots.discard(key)
+                self._active_key = None
+            if self.backup_dir.exists() and not self.final_dir.exists():
+                shutil.rmtree(self.staged_dir, ignore_errors=True)
+                return
+            shutil.rmtree(self.stage_root, ignore_errors=True)
 
 
 def _build_pil_views(

@@ -8,6 +8,7 @@ import signal
 import struct
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -413,6 +414,69 @@ def test_commit_and_rollback_double_rename_failure_preserves_backup(
     assert cleaned == 1
     assert not ws.stage_root.exists()
     assert (ws.final_dir / "original.png").read_bytes() == b"ORIGINAL_DATA"
+
+
+def test_same_process_concurrent_workspaces_do_not_delete_each_other(
+    tmp_path: Path,
+) -> None:
+    res_dir = tmp_path / "same_proc"
+    ws1 = StagingWorkspace(res_dir)
+    ws2 = StagingWorkspace(res_dir)
+
+    staged1 = ws1.prepare()
+    (staged1 / "from_ws1.png").write_bytes(b"WS1")
+
+    # Preparing a second workspace in the same process must not wipe ws1's stage.
+    staged2 = ws2.prepare()
+    (staged2 / "from_ws2.png").write_bytes(b"WS2")
+    assert staged1 != staged2
+    assert (staged1 / "from_ws1.png").read_bytes() == b"WS1"
+    assert StagingWorkspace.recover_orphans(res_dir) == 0
+
+    # Double-preparing an already active workspace fails safely without unregistering it.
+    with pytest.raises(RuntimeError):
+        ws1.prepare()
+    assert StagingWorkspace.recover_orphans(res_dir) == 0
+
+    try:
+        ws1.commit()
+    finally:
+        ws1.cleanup()
+
+    assert (res_dir / "bitplanes" / "from_ws1.png").read_bytes() == b"WS1"
+    assert (staged2 / "from_ws2.png").read_bytes() == b"WS2"
+
+    try:
+        ws2.commit()
+    finally:
+        ws2.cleanup()
+
+    assert (res_dir / "bitplanes" / "from_ws2.png").read_bytes() == b"WS2"
+    assert not (res_dir / "bitplanes" / "from_ws1.png").exists()
+    assert list(res_dir.glob(".bp-work-*")) == []
+
+
+def test_concurrent_threads_sharing_result_dir_serialize_cleanly(
+    tmp_path: Path,
+) -> None:
+    img_path = tmp_path / "thread_sample.png"
+    rng = np.random.default_rng(123)
+    arr = rng.integers(0, 256, size=(64, 64, 4), dtype=np.uint8)
+    Image.fromarray(arr, mode="RGBA").save(img_path)
+
+    res_dir = tmp_path / "shared_threads"
+
+    def _run_once(_: int) -> object:
+        return BitPlanesAnalyzer().run(_ctx(img_path, res_dir))
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_run_once, range(4)))
+
+    assert all(r.status == "found" for r in results)
+    assert all(len(r.files) == 37 for r in results)
+    assert list(res_dir.glob(".bp-work-*")) == []
+    for rel in results[0].files:
+        assert (res_dir / rel).is_file()
 
 
 def test_repo_lsb_sample_end_to_end(tmp_path: Path) -> None:
