@@ -742,3 +742,146 @@ def test_concurrent_recovery_skips_active_stage_and_serializes_runs(
     assert max_active == 1
     assert len(list((ctx.result_dir / "bitplanes").glob("*.png"))) == 37
     assert list(ctx.result_dir.glob(".bitplanes-stage-*")) == []
+
+
+def test_streaming_and_in_memory_match_reference_across_strips_and_odd_width(
+    tmp_path: Path,
+) -> None:
+    from app.analyzers.bitplanes import REMAP_SEEDS, _build_remap_tables
+
+    # Odd width (not a multiple of 8) and height spanning multiple strips (> _STRIP_ROWS).
+    width, height = 37, 600
+    rng = np.random.default_rng(2026)
+    rgba = rng.integers(0, 256, size=(height, width, 4), dtype=np.uint8)
+
+    rgba_path = tmp_path / "multistrip_rgba.png"
+    Image.fromarray(rgba, mode="RGBA").save(rgba_path, compress_level=1)
+
+    with Image.open(rgba_path) as img:
+        decomp = decompose(img)
+
+    ctx = _make_ctx(rgba_path, tmp_path / "rgba_run")
+    res = BitPlanesAnalyzer().run(ctx)
+    assert res.status == "nothing"
+    assert len(res.files) == 37
+
+    # Verify all 32 bit planes against direct bit shifts.
+    for ch_idx, ch_name in enumerate(("r", "g", "b", "a")):
+        ch = rgba[:, :, ch_idx]
+        for bit in range(8):
+            expected = (((ch >> bit) & 1) * 255).astype(np.uint8)
+            mem_arr = np.asarray(decomp.planes[f"{ch_name}_bit_{bit}"].convert("L"))
+            np.testing.assert_array_equal(mem_arr, expected)
+            with Image.open(ctx.result_dir / "bitplanes" / f"{ch_name}_bit_{bit}.png") as im:
+                np.testing.assert_array_equal(np.asarray(im.convert("L")), expected)
+
+    # Verify rgb_lsb.
+    expected_lsb = ((rgba[:, :, :3] & 1) * np.uint8(255)).astype(np.uint8)
+    np.testing.assert_array_equal(np.asarray(decomp.rgb_lsb), expected_lsb)
+    with Image.open(ctx.result_dir / "bitplanes" / "rgb_lsb.png") as lsb_im:
+        np.testing.assert_array_equal(np.asarray(lsb_im), expected_lsb)
+
+    # Verify all 4 remaps against the reference bijective formula.
+    for idx, seed in enumerate(REMAP_SEEDS):
+        tables = _build_remap_tables(seed, idx)
+        p0, p1, p2 = tables.channel_perm
+        l0, l1, l2 = tables.luts
+        o0 = l0[rgba[:, :, p0]]
+        o1 = l1[rgba[:, :, p1] ^ tables.mix01[o0]]
+        o2 = l2[rgba[:, :, p2] ^ tables.mix02[o0] ^ tables.mix12[o1]]
+        expected_remap = np.stack((o0, o1, o2), axis=-1)
+
+        np.testing.assert_array_equal(np.asarray(decomp.remaps[f"remap_{idx}"]), expected_remap)
+        with Image.open(ctx.result_dir / "bitplanes" / f"remap_{idx}.png") as rm_im:
+            np.testing.assert_array_equal(np.asarray(rm_im), expected_remap)
+
+    # Also verify strip-based RGB (no alpha) normalization preserves all channels and alpha=255.
+    rgb_path = tmp_path / "multistrip_rgb.png"
+    Image.fromarray(rgba[:, :, :3], mode="RGB").save(rgb_path, compress_level=1)
+    with Image.open(rgb_path) as rgb_img:
+        norm_rgba, src_mode, _ = normalize_to_rgba(rgb_img)
+    assert src_mode == "RGB"
+    np.testing.assert_array_equal(norm_rgba[:, :, :3], rgba[:, :, :3])
+    assert int(norm_rgba[:, :, 3].min()) == 255
+
+
+def test_worker_scratch_reuses_buffers_across_strips_and_views() -> None:
+    from app.analyzers.bitplanes import _WorkerScratch
+
+    scratch = _WorkerScratch(width=53, max_strip_h=64)
+
+    w_full = scratch.plane_work(64)
+    w_tail = scratch.plane_work(19)
+    assert np.shares_memory(w_full, w_tail)
+    assert w_tail.shape == (19, 53)
+
+    s0_a, s1_a = scratch.remap_pair(64)
+    s0_b, s1_b = scratch.remap_pair(19)
+    assert np.shares_memory(s0_a, w_full)
+    assert np.shares_memory(s0_a, s0_b)
+    assert np.shares_memory(s1_a, s1_b)
+
+    bf_a = scratch.bit_filtered(64)
+    bf_b = scratch.bit_filtered(19)
+    assert np.shares_memory(bf_a, bf_b)
+    assert bf_a.shape == (64, (53 + 7) // 8 + 1)
+    assert int(bf_a[:, 0].max()) == 0
+
+    rf_a, rv_a = scratch.rgb_filtered(64)
+    rf_b, rv_b = scratch.rgb_filtered(19)
+    assert np.shares_memory(rf_a, rf_b)
+    assert np.shares_memory(rf_a, rv_a)
+    assert np.shares_memory(rf_b, rv_b)
+    assert rv_a.shape == (64, 53, 3)
+    assert int(rf_a[:, 0].max()) == 0
+
+    # Writing through the 3D view lands directly in filtered[:, 1:] with filter byte intact.
+    rv_b[0, 0] = (11, 22, 33)
+    assert int(rf_b[0, 0]) == 0
+    assert list(rf_b[0, 1:4]) == [11, 22, 33]
+
+
+def test_streaming_png_multi_idat_chunks_and_exact_byte_count(tmp_path: Path) -> None:
+    from app.analyzers.bitplanes import (
+        _IDAT_CHUNK_LIMIT,
+        _build_remap_tables,
+        _stream_remap_png,
+    )
+
+    # Incompressible random 300x300 RGB produces > 200 KiB of IDAT -> multiple 64 KiB chunks.
+    rng = np.random.default_rng(99)
+    rgba = rng.integers(0, 256, size=(300, 300, 4), dtype=np.uint8)
+    tables = _build_remap_tables(101, 0)
+    out_path = tmp_path / "multi_idat.png"
+
+    bytes_written = _stream_remap_png(rgba, tables, out_path, compress_level=1)
+    raw = out_path.read_bytes()
+    assert bytes_written == len(raw)
+    assert raw[:8] == b"\x89PNG\r\n\x1a\n"
+
+    # Parse all PNG chunks and verify IDAT size cap and CRC-32 checksums.
+    pos = 8
+    idat_sizes: list[int] = []
+    chunk_types: list[bytes] = []
+    while pos < len(raw):
+        length = struct.unpack(">I", raw[pos : pos + 4])[0]
+        ctype = raw[pos + 4 : pos + 8]
+        data = raw[pos + 8 : pos + 8 + length]
+        expected_crc = struct.unpack(">I", raw[pos + 8 + length : pos + 12 + length])[0]
+        actual_crc = zlib.crc32(data, zlib.crc32(ctype)) & 0xFFFFFFFF
+        assert actual_crc == expected_crc
+        chunk_types.append(ctype)
+        if ctype == b"IDAT":
+            idat_sizes.append(length)
+        pos += 12 + length
+
+    assert chunk_types[0] == b"IHDR"
+    assert chunk_types[-1] == b"IEND"
+    assert len(idat_sizes) >= 2
+    assert all(sz <= _IDAT_CHUNK_LIMIT for sz in idat_sizes)
+
+    with Image.open(out_path) as decoded:
+        assert decoded.size == (300, 300)
+        assert decoded.mode == "RGB"
+        assert np.asarray(decoded).shape == (300, 300, 3)
+

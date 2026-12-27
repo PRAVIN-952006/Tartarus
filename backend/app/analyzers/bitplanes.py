@@ -34,7 +34,7 @@ MAX_IMAGE_PIXELS = 100_000_000
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _IDAT_CHUNK_LIMIT = 65536
-_STRIP_ROWS = 512
+_STRIP_ROWS = 256
 _DEFAULT_COMPRESS_LEVEL = 1
 _STAGE_PREFIX = ".bitplanes-stage-"
 _STAGE_REGISTRY_LOCK = threading.Lock()
@@ -185,15 +185,27 @@ def normalize_to_rgba(
 
     if source_mode == "RGBA":
         image.load()
-        rgba = np.asarray(image, dtype=np.uint8)
-        return np.ascontiguousarray(rgba), source_mode, None
+        rgba = np.empty((height, width, 4), dtype=np.uint8)
+        for y0 in range(0, height, _STRIP_ROWS):
+            y1 = min(y0 + _STRIP_ROWS, height)
+            strip = image.crop((0, y0, width, y1))
+            try:
+                rgba[y0:y1] = np.asarray(strip, dtype=np.uint8)
+            finally:
+                strip.close()
+        return rgba, source_mode, None
 
     if source_mode == "RGB" and "transparency" not in image.info:
         image.load()
-        rgb = np.asarray(image, dtype=np.uint8)
         rgba = np.empty((height, width, 4), dtype=np.uint8)
-        rgba[:, :, :3] = rgb
         rgba[:, :, 3] = 255
+        for y0 in range(0, height, _STRIP_ROWS):
+            y1 = min(y0 + _STRIP_ROWS, height)
+            strip = image.crop((0, y0, width, y1))
+            try:
+                rgba[y0:y1, :, :3] = np.asarray(strip, dtype=np.uint8)
+            finally:
+                strip.close()
         return rgba, source_mode, None
 
     image.load()
@@ -222,18 +234,93 @@ def _build_remap_tables(seed: int, index: int) -> RemapTables:
     )
 
 
-def _apply_remap_slice(rgb_slice: np.ndarray, tables: RemapTables) -> np.ndarray:
+class _WorkerScratch:
+    """Reusable per-worker strip buffers to avoid repeated temporary allocations."""
+
+    def __init__(self, width: int, max_strip_h: int) -> None:
+        self.width = width
+        self.max_strip_h = max(1, max_strip_h)
+        self._plane_work: np.ndarray | None = None
+        self._remap_tmp: np.ndarray | None = None
+        self._bit_filtered: np.ndarray | None = None
+        self._rgb_filtered: np.ndarray | None = None
+
+    def plane_work(self, strip_h: int) -> np.ndarray:
+        if self._plane_work is None or strip_h > self._plane_work.shape[0]:
+            self._plane_work = np.empty(
+                (max(self.max_strip_h, strip_h), self.width), dtype=np.uint8
+            )
+        return self._plane_work[:strip_h]
+
+    def remap_pair(self, strip_h: int) -> tuple[np.ndarray, np.ndarray]:
+        s0 = self.plane_work(strip_h)
+        if self._remap_tmp is None or strip_h > self._remap_tmp.shape[0]:
+            self._remap_tmp = np.empty(
+                (max(self.max_strip_h, strip_h), self.width), dtype=np.uint8
+            )
+        return s0, self._remap_tmp[:strip_h]
+
+    def bit_filtered(self, strip_h: int) -> np.ndarray:
+        row_bytes = (self.width + 7) // 8
+        if self._bit_filtered is None or strip_h > self._bit_filtered.shape[0]:
+            buf = np.empty(
+                (max(self.max_strip_h, strip_h), row_bytes + 1), dtype=np.uint8
+            )
+            buf[:, 0] = 0
+            self._bit_filtered = buf
+        return self._bit_filtered[:strip_h]
+
+    def rgb_filtered(self, strip_h: int) -> tuple[np.ndarray, np.ndarray]:
+        if self._rgb_filtered is None or strip_h > self._rgb_filtered.shape[0]:
+            buf = np.empty(
+                (max(self.max_strip_h, strip_h), self.width * 3 + 1), dtype=np.uint8
+            )
+            buf[:, 0] = 0
+            self._rgb_filtered = buf
+        filtered = self._rgb_filtered[:strip_h]
+        rgb_view = np.ndarray(
+            shape=(strip_h, self.width, 3),
+            dtype=np.uint8,
+            buffer=self._rgb_filtered,
+            offset=1,
+            strides=(self._rgb_filtered.strides[0], 3, 1),
+        )
+        return filtered, rgb_view
+
+
+def _apply_remap_slice(
+    rgb_slice: np.ndarray,
+    tables: RemapTables,
+    *,
+    out: np.ndarray | None = None,
+    scratch: _WorkerScratch | None = None,
+) -> np.ndarray:
     """Apply bijective 3-channel permutation with cross-channel diffusion."""
+    strip_h, width = rgb_slice.shape[0], rgb_slice.shape[1]
     p0, p1, p2 = tables.channel_perm
     l0, l1, l2 = tables.luts
-    o0 = l0[rgb_slice[:, :, p0]]
-    o1 = l1[rgb_slice[:, :, p1] ^ tables.mix01[o0]]
-    o2 = l2[rgb_slice[:, :, p2] ^ tables.mix02[o0] ^ tables.mix12[o1]]
 
-    out = np.empty((rgb_slice.shape[0], rgb_slice.shape[1], 3), dtype=np.uint8)
-    out[:, :, 0] = o0
-    out[:, :, 1] = o1
-    out[:, :, 2] = o2
+    if out is None:
+        out = np.empty((strip_h, width, 3), dtype=np.uint8)
+
+    if scratch is not None and scratch.width == width:
+        s0, s1 = scratch.remap_pair(strip_h)
+    else:
+        s0 = np.empty((strip_h, width), dtype=np.uint8)
+        s1 = np.empty((strip_h, width), dtype=np.uint8)
+
+    s0[:] = l0[rgb_slice[:, :, p0]]
+    out[:, :, 0] = s0
+
+    s1[:] = tables.mix01[s0]
+    np.bitwise_xor(s1, rgb_slice[:, :, p1], out=s1)
+    s1[:] = l1[s1]
+    out[:, :, 1] = s1
+
+    s0[:] = tables.mix02[s0]
+    np.bitwise_xor(s0, tables.mix12[s1], out=s0)
+    np.bitwise_xor(s0, rgb_slice[:, :, p2], out=s0)
+    out[:, :, 2] = l2[s0]
     return out
 
 
@@ -280,6 +367,17 @@ def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
     return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
 
 
+def _write_png_chunk(fh: Any, chunk_type: bytes, data: bytes | memoryview) -> int:
+    """Write one PNG chunk directly to *fh* without concatenating payload bytes."""
+    crc = zlib.crc32(data, zlib.crc32(chunk_type)) & 0xFFFFFFFF
+    fh.write(struct.pack(">I", len(data)))
+    fh.write(chunk_type)
+    if data:
+        fh.write(data)
+    fh.write(struct.pack(">I", crc))
+    return len(data) + 12
+
+
 def _write_streaming_png(
     out_path: Path,
     width: int,
@@ -287,7 +385,7 @@ def _write_streaming_png(
     *,
     color_type: int,
     bit_depth: int,
-    strip_bytes_iter: Iterator[bytes],
+    strip_bytes_iter: Iterator[bytes | memoryview],
     compress_level: int = _DEFAULT_COMPRESS_LEVEL,
     stop_event: threading.Event | None = None,
 ) -> int:
@@ -295,27 +393,57 @@ def _write_streaming_png(
     ihdr = struct.pack(">IIBBBBB", width, height, bit_depth, color_type, 0, 0, 0)
     compressor = zlib.compressobj(level=compress_level)
     buffer = bytearray()
+    bytes_written = len(_PNG_SIGNATURE)
 
     with out_path.open("wb") as fh:
         fh.write(_PNG_SIGNATURE)
-        fh.write(_png_chunk(b"IHDR", ihdr))
+        bytes_written += _write_png_chunk(fh, b"IHDR", ihdr)
         for raw_strip in strip_bytes_iter:
             if stop_event is not None and stop_event.is_set():
                 raise _AbortedWriteError
             compressed = compressor.compress(raw_strip)
-            if compressed:
+            if not compressed:
+                continue
+            if not buffer and len(compressed) >= _IDAT_CHUNK_LIMIT:
+                comp_view = memoryview(compressed)
+                offset = 0
+                limit = len(comp_view)
+                while limit - offset >= _IDAT_CHUNK_LIMIT:
+                    bytes_written += _write_png_chunk(
+                        fh, b"IDAT", comp_view[offset : offset + _IDAT_CHUNK_LIMIT]
+                    )
+                    offset += _IDAT_CHUNK_LIMIT
+                if offset < limit:
+                    buffer.extend(comp_view[offset:])
+                comp_view.release()
+            else:
                 buffer.extend(compressed)
-                while len(buffer) >= _IDAT_CHUNK_LIMIT:
-                    fh.write(_png_chunk(b"IDAT", bytes(buffer[:_IDAT_CHUNK_LIMIT])))
-                    del buffer[:_IDAT_CHUNK_LIMIT]
+                if len(buffer) >= _IDAT_CHUNK_LIMIT:
+                    buf_view = memoryview(buffer)
+                    offset = 0
+                    limit = len(buf_view)
+                    while limit - offset >= _IDAT_CHUNK_LIMIT:
+                        bytes_written += _write_png_chunk(
+                            fh, b"IDAT", buf_view[offset : offset + _IDAT_CHUNK_LIMIT]
+                        )
+                        offset += _IDAT_CHUNK_LIMIT
+                    buf_view.release()
+                    del buffer[:offset]
         tail = compressor.flush()
         if tail:
             buffer.extend(tail)
         if buffer:
-            fh.write(_png_chunk(b"IDAT", bytes(buffer)))
-        fh.write(_png_chunk(b"IEND", b""))
+            buf_view = memoryview(buffer)
+            offset = 0
+            limit = len(buf_view)
+            while offset < limit:
+                end = min(offset + _IDAT_CHUNK_LIMIT, limit)
+                bytes_written += _write_png_chunk(fh, b"IDAT", buf_view[offset:end])
+                offset = end
+            buf_view.release()
+        bytes_written += _write_png_chunk(fh, b"IEND", b"")
 
-    return out_path.stat().st_size
+    return bytes_written
 
 
 def _stream_bitplane_png(
@@ -325,19 +453,29 @@ def _stream_bitplane_png(
     *,
     compress_level: int = _DEFAULT_COMPRESS_LEVEL,
     stop_event: threading.Event | None = None,
+    scratch: _WorkerScratch | None = None,
 ) -> tuple[int, float]:
     """Stream one 1-bit monochrome PNG bit plane and compute its white ratio."""
     height, width = channel.shape
     mask = np.uint8(1 << bit)
     ones_count = 0
+    active_scratch = (
+        scratch
+        if (scratch is not None and scratch.width == width)
+        else _WorkerScratch(width, min(_STRIP_ROWS, height))
+    )
 
-    def strips() -> Iterator[bytes]:
+    def strips() -> Iterator[memoryview]:
         nonlocal ones_count
         for y0 in range(0, height, _STRIP_ROWS):
             y1 = min(y0 + _STRIP_ROWS, height)
-            bits = (channel[y0:y1] & mask) != 0
-            ones_count += int(np.count_nonzero(bits))
-            yield _prepend_filter_zero(np.packbits(bits, axis=1))
+            strip_h = y1 - y0
+            work = active_scratch.plane_work(strip_h)
+            np.bitwise_and(channel[y0:y1], mask, out=work)
+            ones_count += int(np.count_nonzero(work))
+            filtered = active_scratch.bit_filtered(strip_h)
+            filtered[:, 1:] = np.packbits(work, axis=1)
+            yield memoryview(filtered)
 
     try:
         num_bytes = _write_streaming_png(
@@ -362,18 +500,24 @@ def _stream_rgb_lsb_png(
     *,
     compress_level: int = _DEFAULT_COMPRESS_LEVEL,
     stop_event: threading.Event | None = None,
+    scratch: _WorkerScratch | None = None,
 ) -> int:
     """Stream the combined RGB LSB (bit 0 of R, G, B scaled to 0/255) as RGB PNG."""
     height, width, _ = rgba.shape
+    active_scratch = (
+        scratch
+        if (scratch is not None and scratch.width == width)
+        else _WorkerScratch(width, min(_STRIP_ROWS, height))
+    )
 
-    def strips() -> Iterator[bytes]:
+    def strips() -> Iterator[memoryview]:
         for y0 in range(0, height, _STRIP_ROWS):
             y1 = min(y0 + _STRIP_ROWS, height)
             strip_h = y1 - y0
-            rgb = ((rgba[y0:y1, :, :3] & 1) * np.uint8(255)).reshape(
-                strip_h, width * 3
-            )
-            yield _prepend_filter_zero(rgb)
+            filtered, rgb_view = active_scratch.rgb_filtered(strip_h)
+            np.bitwise_and(rgba[y0:y1, :, :3], np.uint8(1), out=rgb_view)
+            np.multiply(rgb_view, np.uint8(255), out=rgb_view)
+            yield memoryview(filtered)
 
     try:
         return _write_streaming_png(
@@ -397,16 +541,25 @@ def _stream_remap_png(
     *,
     compress_level: int = _DEFAULT_COMPRESS_LEVEL,
     stop_event: threading.Event | None = None,
+    scratch: _WorkerScratch | None = None,
 ) -> int:
     """Stream a bijective 24-bit seeded colour remap as an RGB PNG."""
     height, width, _ = rgba.shape
+    active_scratch = (
+        scratch
+        if (scratch is not None and scratch.width == width)
+        else _WorkerScratch(width, min(_STRIP_ROWS, height))
+    )
 
-    def strips() -> Iterator[bytes]:
+    def strips() -> Iterator[memoryview]:
         for y0 in range(0, height, _STRIP_ROWS):
             y1 = min(y0 + _STRIP_ROWS, height)
             strip_h = y1 - y0
-            remapped = _apply_remap_slice(rgba[y0:y1], tables)
-            yield _prepend_filter_zero(remapped.reshape(strip_h, width * 3))
+            filtered, rgb_view = active_scratch.rgb_filtered(strip_h)
+            _apply_remap_slice(
+                rgba[y0:y1], tables, out=rgb_view, scratch=active_scratch
+            )
+            yield memoryview(filtered)
 
     try:
         return _write_streaming_png(
@@ -431,6 +584,7 @@ def _build_in_memory_views(
     """Build all 37 PIL Images in memory from a normalized RGBA array."""
     height, width, _ = rgba.shape
     row_bytes = (width + 7) // 8
+    scratch = _WorkerScratch(width, min(_STRIP_ROWS, height))
     planes: dict[str, Image.Image] = {}
 
     for ch_idx, ch_name in enumerate(CHANNELS):
@@ -440,7 +594,9 @@ def _build_in_memory_views(
             packed = np.empty((height, row_bytes), dtype=np.uint8)
             for y0 in range(0, height, _STRIP_ROWS):
                 y1 = min(y0 + _STRIP_ROWS, height)
-                packed[y0:y1] = np.packbits((channel[y0:y1] & mask) != 0, axis=1)
+                work = scratch.plane_work(y1 - y0)
+                np.bitwise_and(channel[y0:y1], mask, out=work)
+                packed[y0:y1] = np.packbits(work, axis=1)
             planes[f"{ch_name}_bit_{bit}"] = Image.frombytes(
                 "1", (width, height), packed.tobytes()
             )
@@ -448,7 +604,9 @@ def _build_in_memory_views(
     rgb_lsb_arr = np.empty((height, width, 3), dtype=np.uint8)
     for y0 in range(0, height, _STRIP_ROWS):
         y1 = min(y0 + _STRIP_ROWS, height)
-        rgb_lsb_arr[y0:y1] = (rgba[y0:y1, :, :3] & 1) * np.uint8(255)
+        dest = rgb_lsb_arr[y0:y1]
+        np.bitwise_and(rgba[y0:y1, :, :3], np.uint8(1), out=dest)
+        np.multiply(dest, np.uint8(255), out=dest)
     rgb_lsb = Image.fromarray(rgb_lsb_arr, mode="RGB")
 
     remaps: dict[str, Image.Image] = {}
@@ -457,7 +615,9 @@ def _build_in_memory_views(
         remap_arr = np.empty((height, width, 3), dtype=np.uint8)
         for y0 in range(0, height, _STRIP_ROWS):
             y1 = min(y0 + _STRIP_ROWS, height)
-            remap_arr[y0:y1] = _apply_remap_slice(rgba[y0:y1], tables)
+            _apply_remap_slice(
+                rgba[y0:y1], tables, out=remap_arr[y0:y1], scratch=scratch
+            )
         remaps[f"remap_{idx}"] = Image.fromarray(remap_arr, mode="RGB")
 
     return planes, rgb_lsb, remaps
@@ -513,13 +673,26 @@ def _write_view_set(
 ) -> tuple[dict[str, str], dict[str, float], int]:
     """Encode all 37 PNGs into *target_dir* with bounded in-flight tasks."""
     target_dir.mkdir(parents=True, exist_ok=True)
+    height, width, _ = rgba.shape
+    strip_cap = min(_STRIP_ROWS, height)
     rel_paths: dict[str, str] = {}
     ones_ratio: dict[str, float] = {}
     total_bytes = 0
     max_outstanding = max(1, max_workers)
 
     stop_event = threading.Event()
-    tasks: list[tuple[str, str, Callable[[], Any]]] = []
+    worker_local = threading.local()
+
+    def _get_scratch() -> _WorkerScratch:
+        buf = getattr(worker_local, "scratch", None)
+        if buf is None:
+            buf = _WorkerScratch(width, strip_cap)
+            worker_local.scratch = buf
+        return buf
+
+    plane_tasks: list[tuple[str, str, Callable[[], Any]]] = []
+    heavy_tasks: list[tuple[str, str, Callable[[], Any]]] = []
+
     for ch_idx, ch_name in enumerate(CHANNELS):
         channel = rgba[:, :, ch_idx]
         for bit in range(NUM_BITS):
@@ -527,23 +700,32 @@ def _write_view_set(
             filename = f"{key}.png"
             rel_paths[key] = f"{rel_prefix}/{filename}"
             out_path = target_dir / filename
-            tasks.append(
+            plane_tasks.append(
                 (
                     "plane",
                     key,
                     lambda c=channel, b=bit, p=out_path: _stream_bitplane_png(
-                        c, b, p, compress_level=compress_level, stop_event=stop_event
+                        c,
+                        b,
+                        p,
+                        compress_level=compress_level,
+                        stop_event=stop_event,
+                        scratch=_get_scratch(),
                     ),
                 )
             )
 
     rel_paths["rgb_lsb"] = f"{rel_prefix}/rgb_lsb.png"
-    tasks.append(
+    heavy_tasks.append(
         (
             "view",
             "rgb_lsb",
             lambda p=target_dir / "rgb_lsb.png": _stream_rgb_lsb_png(
-                rgba, p, compress_level=compress_level, stop_event=stop_event
+                rgba,
+                p,
+                compress_level=compress_level,
+                stop_event=stop_event,
+                scratch=_get_scratch(),
             ),
         )
     )
@@ -553,15 +735,23 @@ def _write_view_set(
         filename = f"{key}.png"
         rel_paths[key] = f"{rel_prefix}/{filename}"
         tables = _build_remap_tables(seed, idx)
-        tasks.append(
+        heavy_tasks.append(
             (
                 "view",
                 key,
                 lambda t=tables, p=target_dir / filename: _stream_remap_png(
-                    rgba, t, p, compress_level=compress_level, stop_event=stop_event
+                    rgba,
+                    t,
+                    p,
+                    compress_level=compress_level,
+                    stop_event=stop_event,
+                    scratch=_get_scratch(),
                 ),
             )
         )
+
+    # Schedule heavier 24-bit RGB tasks first to avoid tail latency on large images.
+    tasks = heavy_tasks + plane_tasks
 
     pending: dict[Future[Any], tuple[str, str]] = {}
 
