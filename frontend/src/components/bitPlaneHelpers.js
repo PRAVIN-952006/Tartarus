@@ -142,6 +142,59 @@ function extractViewsMap(toolResult, explicitViews) {
  * Generated sample images are strictly reserved for explicit demoMode === true; real
  * submissions never silently substitute sample planes for missing artifacts.
  */
+const ALL_CANONICAL_VIEW_KEYS = [
+  ...CHANNEL_GROUPS.flatMap((ch) => BIT_ORDER.map((bit) => `${ch.id}_bit_${bit}`)),
+  ...REMAP_SPECS.map((spec) => spec.key),
+];
+
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Resolve canonical view/stat keys even when worker password redaction replaced
+ * a matching substring in dict keys with "[redacted]" (e.g. password "bit" or "0").
+ * Uses exact matches first, then deterministic unique 1-to-1 pattern matching.
+ */
+export function resolveCanonicalMap(rawMap, canonicalKeys = ALL_CANONICAL_VIEW_KEYS) {
+  if (!rawMap || typeof rawMap !== 'object') return {};
+
+  const resolved = {};
+  const usedRawKeys = new Set();
+  const remainingCanonical = [];
+
+  for (const key of canonicalKeys) {
+    if (Object.prototype.hasOwnProperty.call(rawMap, key)) {
+      resolved[key] = rawMap[key];
+      usedRawKeys.add(key);
+    } else {
+      remainingCanonical.push(key);
+    }
+  }
+
+  if (remainingCanonical.length === 0) return resolved;
+
+  const redactedEntries = Object.keys(rawMap)
+    .filter((k) => !usedRawKeys.has(k) && k.includes('[redacted]'))
+    .map((rawKey) => ({
+      rawKey,
+      pattern: new RegExp(
+        `^${rawKey.split('[redacted]').map(escapeRegex).join('.+')}$`,
+      ),
+    }));
+
+  if (redactedEntries.length === 0) return resolved;
+
+  for (const key of remainingCanonical) {
+    const matches = redactedEntries.filter(({ pattern }) => pattern.test(key));
+    if (matches.length === 1) {
+      resolved[key] = rawMap[matches[0].rawKey];
+    }
+  }
+
+  return resolved;
+}
+
 export function buildPlaneCatalog({
   toolResult,
   views,
@@ -150,10 +203,11 @@ export function buildPlaneCatalog({
   demoMode = false,
 } = {}) {
   const isSample = Boolean(demoMode);
-  const viewsMap = isSample ? null : extractViewsMap(toolResult, views);
+  const rawViewsMap = isSample ? null : extractViewsMap(toolResult, views);
+  const viewsMap = isSample ? null : resolveCanonicalMap(rawViewsMap);
   const meta = isSample ? {} : toolResult?.output?.meta || toolResult?.output || {};
-  const onesRatioMap = meta.plane_ones_ratio || {};
-  const entropyMap = meta.plane_entropy_bits || {};
+  const onesRatioMap = isSample ? {} : resolveCanonicalMap(meta.plane_ones_ratio);
+  const entropyMap = isSample ? {} : resolveCanonicalMap(meta.plane_entropy_bits);
   const baseUrl =
     fileBaseUrl || (submissionId ? `/api/submissions/${encodeURIComponent(submissionId)}/files` : '');
 
@@ -167,6 +221,8 @@ export function buildPlaneCatalog({
       const previewRaw = typeof entry === 'string' ? entry : entry?.preview || entry?.full;
       const previewSrc = isSample ? null : resolveAssetUrl(previewRaw, baseUrl);
       const fullSrc = isSample ? null : resolveAssetUrl(fullRaw, baseUrl);
+      const hasFullRes = isSample || Boolean(fullSrc);
+      const isPreviewOnly = !isSample && !fullSrc && Boolean(previewSrc);
       const bitTag = bit === 7 ? 'MSB' : bit === 0 ? 'LSB' : null;
 
       items.push({
@@ -183,6 +239,8 @@ export function buildPlaneCatalog({
         filename: `${key}.png`,
         previewSrc,
         fullSrc,
+        hasFullRes,
+        isPreviewOnly,
         available: isSample || Boolean(previewSrc || fullSrc),
         onesRatio: typeof onesRatioMap[key] === 'number' ? onesRatioMap[key] : null,
         entropyBits: typeof entropyMap[key] === 'number' ? entropyMap[key] : null,
@@ -197,6 +255,8 @@ export function buildPlaneCatalog({
     const previewRaw = typeof entry === 'string' ? entry : entry?.preview || entry?.full;
     const previewSrc = isSample ? null : resolveAssetUrl(previewRaw, baseUrl);
     const fullSrc = isSample ? null : resolveAssetUrl(fullRaw, baseUrl);
+    const hasFullRes = isSample || Boolean(fullSrc);
+    const isPreviewOnly = !isSample && !fullSrc && Boolean(previewSrc);
 
     items.push({
       key: spec.key,
@@ -211,6 +271,8 @@ export function buildPlaneCatalog({
       filename: spec.filename,
       previewSrc,
       fullSrc,
+      hasFullRes,
+      isPreviewOnly,
       available: isSample || Boolean(previewSrc || fullSrc),
       onesRatio: null,
       entropyBits: null,
@@ -417,6 +479,7 @@ export async function downloadPlaneImage(plane, submissionId) {
     throw new Error('No bit plane selected for download.');
   }
 
+  const isPreviewFallback = !plane.isSample && !plane.fullSrc && Boolean(plane.previewSrc);
   const src = plane.isSample
     ? renderSamplePlaneDataUrl(plane.key)
     : plane.fullSrc || plane.previewSrc || '';
@@ -426,7 +489,10 @@ export async function downloadPlaneImage(plane, submissionId) {
   }
 
   const prefix = submissionId ? `${submissionId.replace(/[^a-zA-Z0-9_-]/g, '')}-` : 'tartarus-';
-  const downloadName = `${prefix}${plane.filename}`;
+  const baseFilename = isPreviewFallback
+    ? plane.filename.replace(/\.png$/i, '-preview.png')
+    : plane.filename;
+  const downloadName = `${prefix}${baseFilename}`;
 
   const triggerAnchor = (href) => {
     const link = document.createElement('a');

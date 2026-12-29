@@ -51,6 +51,27 @@ def _normalize_relative_artifact_path(raw_path: str) -> str:
     return pure.as_posix()
 
 
+def _detect_media_type(artifact: Path) -> str:
+    """Resolve media type from filename, falling back to magic bytes for redacted extensions."""
+    guessed = mimetypes.guess_type(artifact.name)[0]
+    if guessed:
+        return guessed
+    try:
+        with artifact.open("rb") as fh:
+            head = fh.read(12)
+    except OSError:
+        return "application/octet-stream"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    return "application/octet-stream"
+
+
 def _resolve_results_root() -> Path:
     if settings.results_dir:
         return Path(settings.results_dir)
@@ -154,7 +175,7 @@ async def get_submission_artifact(
     if not artifact.is_relative_to(submission_dir) or not artifact.is_file():
         raise HTTPException(status_code=404, detail="Artifact file missing")
 
-    media_type = mimetypes.guess_type(artifact.name)[0] or "application/octet-stream"
+    media_type = _detect_media_type(artifact)
     return FileResponse(
         path=artifact,
         media_type=media_type,

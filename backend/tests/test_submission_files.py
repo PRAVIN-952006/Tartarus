@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from PIL import Image
 
 from app.analyzers.base import AnalyzerContext
 from app.analyzers.bitplanes import BitPlanesAnalyzer
 from app.api.deps import get_submission_repository, get_tool_result_repository
+from app.api.submissions import _normalize_relative_artifact_path
 from app.config import settings
 from app.main import app
 from app.models import Submission, ToolResult
+from app.workers.analysis import process_submission
 
 
 class FakeSubmissionRepository:
@@ -24,10 +28,35 @@ class FakeSubmissionRepository:
     async def get(self, submission_id: str) -> Submission | None:
         return self.items.get(submission_id)
 
+    async def set_status(self, submission_id: str, status: str) -> bool:
+        sub = self.items.get(submission_id)
+        if sub is None:
+            return False
+        sub.status = status
+        return True
+
+    async def claim_for_processing(self, submission_id: str, planned_analyzers: int) -> bool:
+        sub = self.items.get(submission_id)
+        if sub is None or sub.status != "queued":
+            return False
+        sub.status = "running"
+        sub.planned_analyzers = planned_analyzers
+        return True
+
 
 class FakeToolResultRepository:
     def __init__(self, by_submission: dict[str, list[ToolResult]] | None = None):
         self.by_submission = by_submission or {}
+
+    async def add(self, result: ToolResult) -> ToolResult:
+        self.by_submission.setdefault(result.submission_id, []).append(result)
+        return result
+
+    async def upsert(self, result: ToolResult) -> ToolResult:
+        bucket = self.by_submission.setdefault(result.submission_id, [])
+        bucket[:] = [r for r in bucket if r.tool != result.tool]
+        bucket.append(result)
+        return result
 
     async def list_for_submission(self, submission_id: str) -> list[ToolResult]:
         return list(self.by_submission.get(submission_id, []))
@@ -135,11 +164,37 @@ def test_rejects_unknown_and_expired_submissions(artifact_client):
     assert expired.status_code == 410
 
 
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "bitplanes/../../secret.txt",
+        "../secret.txt",
+        "..",
+        ".",
+        "/etc/passwd",
+        "bitplanes\\r_bit_0.png",
+        "bitplanes/r_bit_0.png\x00.txt",
+        "",
+        "   ",
+    ],
+)
+def test_path_validator_rejects_traversal_and_invalid_paths(bad_path: str):
+    with pytest.raises(HTTPException) as exc_info:
+        _normalize_relative_artifact_path(bad_path)
+    assert exc_info.value.status_code == 400
+
+
+def test_path_validator_accepts_clean_relative_path():
+    assert _normalize_relative_artifact_path("bitplanes/r_bit_0.png") == "bitplanes/r_bit_0.png"
+
+
 def test_rejects_path_traversal_and_undeclared_files(artifact_client):
     client, sub_id, _, sub_result_dir, _ = artifact_client
 
-    traversal = client.get(f"/api/submissions/{sub_id}/files/bitplanes/../../secret.txt")
-    assert traversal.status_code in {400, 404}
+    encoded_traversal = client.get(
+        f"/api/submissions/{sub_id}/files/bitplanes/%2e%2e/%2e%2e/secret.txt"
+    )
+    assert encoded_traversal.status_code == 400
 
     backslash = client.get(f"/api/submissions/{sub_id}/files/bitplanes%5Cr_bit_0.png")
     assert backslash.status_code == 400
@@ -175,3 +230,109 @@ def test_artifact_response_disallows_stale_cache_after_expiry(artifact_client):
     submission.expires_at = datetime.now(UTC) - timedelta(seconds=1)
     expired = client.get(url, headers=headers)
     assert expired.status_code == 410
+
+
+def _assert_secret_absent_from_strings(value, secret: str) -> None:
+    if isinstance(value, str):
+        assert secret not in value, f"Secret {secret!r} leaked in {value!r}"
+    elif isinstance(value, list):
+        for item in value:
+            _assert_secret_absent_from_strings(item, secret)
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            _assert_secret_absent_from_strings(k, secret)
+            _assert_secret_absent_from_strings(v, secret)
+
+
+@pytest.mark.parametrize("secret", ["bitplanes", "bit", "0", "png"])
+def test_password_redaction_keeps_meta_views_consistent_with_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, secret: str
+):
+    upload_dir = tmp_path / "uploads"
+    results_root = tmp_path / "results"
+    upload_dir.mkdir()
+    results_root.mkdir()
+
+    sha = "b" * 64
+    img_path = upload_dir / f"{sha}.bin"
+    Image.new("RGBA", (16, 16), (171, 205, 239, 255)).save(img_path, format="PNG")
+
+    sub_id = f"sub-redacted-{secret}"
+    now = datetime.now(UTC)
+    submission = Submission(
+        id=sub_id,
+        filename="sample.png",
+        mime="image/png",
+        size=img_path.stat().st_size,
+        sha256=sha,
+        encrypted_password="encrypted-placeholder",
+        status="queued",
+        planned_analyzers=1,
+        created_at=now,
+        expires_at=now + timedelta(hours=1),
+    )
+
+    submissions_repo = FakeSubmissionRepository({sub_id: submission})
+    tools_repo = FakeToolResultRepository({})
+
+    def _in_process_runner(analyzer, ctx, timeout):
+        res = analyzer.run(ctx)
+        return {
+            "status": res.status,
+            "summary": res.summary,
+            "output": res.output,
+            "files": list(res.files),
+            "meta": dict(res.meta),
+        }
+
+    asyncio.run(
+        process_submission(
+            sub_id,
+            submissions_repo,
+            tools_repo,
+            context_factory=AnalyzerContext,
+            analyzers=[BitPlanesAnalyzer()],
+            upload_dir=upload_dir,
+            results_root=results_root,
+            runner=_in_process_runner,
+            password_decryptor=lambda _: secret,
+        )
+    )
+
+    saved_list = tools_repo.by_submission[sub_id]
+    assert len(saved_list) == 1
+    saved = saved_list[0]
+
+    # Password redaction must not be weakened anywhere in persisted results or filenames
+    assert secret not in saved.summary
+    assert secret not in saved.output["text"]
+    _assert_secret_absent_from_strings(saved.output["meta"], secret)
+    assert all(secret not in rel_path for rel_path in saved.files)
+
+    views = saved.output["meta"]["views"]
+    assert len(views) == 37
+    files_set = set(saved.files)
+
+    monkeypatch.setattr(settings, "upload_dir", str(upload_dir))
+    monkeypatch.setattr(settings, "results_dir", str(results_root))
+    app.dependency_overrides[get_submission_repository] = lambda: submissions_repo
+    app.dependency_overrides[get_tool_result_repository] = lambda: tools_repo
+
+    try:
+        client = TestClient(app)
+        checked = 0
+        for entry in views.values():
+            full_rel = entry["full"]
+            prev_rel = entry["preview"]
+            assert full_rel in files_set
+            assert prev_rel in files_set
+            assert (results_root / sub_id / full_rel).is_file()
+            assert (results_root / sub_id / prev_rel).is_file()
+            if checked < 4:
+                res = client.get(f"/api/submissions/{sub_id}/files/{full_rel}")
+                assert res.status_code == 200
+                assert res.headers["content-type"] == "image/png"
+                assert res.content.startswith(b"\x89PNG\r\n\x1a\n")
+                checked += 1
+    finally:
+        app.dependency_overrides.clear()

@@ -235,12 +235,16 @@ function PlaneTile({
             ? `Artifact unavailable for ${plane.title}`
             : isDownloading
               ? `Downloading ${plane.title}…`
-              : `Download ${plane.title}`
+              : plane.isPreviewOnly
+                ? `Download preview (${plane.title})`
+                : `Download ${plane.title}`
         }
         aria-label={
           !plane.available
             ? `Download unavailable for ${plane.title}`
-            : `Download ${plane.title}`
+            : plane.isPreviewOnly
+              ? `Download preview for ${plane.title}`
+              : `Download ${plane.title}`
         }
         className={`absolute right-1.5 bottom-1.5 inline-flex h-7 w-7 items-center justify-center rounded-lg border border-transparent transition-colors focus-visible:outline-2 focus-visible:outline-crimson ${
           downloadDisabled
@@ -330,7 +334,7 @@ function CompareViewport({
         <div className="flex items-center gap-1">
           <button
             type="button"
-            onClick={() => onInspect(plane)}
+            onClick={(e) => onInspect(plane, e.currentTarget)}
             title={`Open ${plane.title} in lightbox`}
             aria-label={`Open ${plane.title} in lightbox`}
             className="btn btn-ghost btn-sm h-7 px-2"
@@ -344,12 +348,16 @@ function CompareViewport({
             title={
               !plane.available
                 ? `Artifact unavailable for ${plane.title}`
-                : `Download ${plane.title}`
+                : plane.isPreviewOnly
+                  ? `Download preview (${plane.title})`
+                  : `Download ${plane.title}`
             }
             aria-label={
               !plane.available
                 ? `Download unavailable for ${plane.title}`
-                : `Download ${plane.title}`
+                : plane.isPreviewOnly
+                  ? `Download preview for ${plane.title}`
+                  : `Download ${plane.title}`
             }
             className="btn btn-ghost btn-sm h-7 px-2 disabled:cursor-not-allowed disabled:opacity-40"
           >
@@ -730,7 +738,13 @@ function LightboxModal({
             type="button"
             disabled={downloadDisabled}
             onClick={() => onDownload(plane)}
-            title={!plane.available ? 'Artifact unavailable' : `Download ${plane.title}`}
+            title={
+              !plane.available
+                ? 'Artifact unavailable'
+                : plane.isPreviewOnly
+                  ? `Download preview (${plane.title})`
+                  : `Download ${plane.title}`
+            }
             className="btn btn-primary btn-sm h-8 disabled:cursor-not-allowed disabled:opacity-45"
           >
             {isDownloading ? (
@@ -739,7 +753,13 @@ function LightboxModal({
               <Download className="h-3.5 w-3.5" aria-hidden="true" />
             )}
             <span className="hidden sm:inline">
-              {!plane.available ? 'Unavailable' : isDownloading ? 'Downloading…' : 'Download'}
+              {!plane.available
+                ? 'Unavailable'
+                : isDownloading
+                  ? 'Downloading…'
+                  : plane.isPreviewOnly
+                    ? 'Download preview'
+                    : 'Download'}
             </span>
           </button>
 
@@ -927,6 +947,11 @@ export default function BitPlaneViewer({
 
   const comparePlaneA = compareKeys[0] ? planeByKey.get(compareKeys[0]) || null : null;
   const comparePlaneB = compareKeys[1] ? planeByKey.get(compareKeys[1]) || null : null;
+
+  const handleOpenLightbox = useCallback((plane, triggerEl) => {
+    lastTriggerRef.current = triggerEl || null;
+    setLightboxKey(plane.key);
+  }, []);
 
   const handleCloseLightbox = useCallback(() => {
     setLightboxKey(null);
@@ -1314,7 +1339,7 @@ export default function BitPlaneViewer({
                   setCompareZoom(2.5);
                 }
               }}
-              onInspect={(p) => setLightboxKey(p.key)}
+              onInspect={handleOpenLightbox}
               onDownload={handleDownload}
               onRemove={(key) => setCompareKeys((prev) => prev.filter((k) => k !== key))}
             />
@@ -1337,7 +1362,7 @@ export default function BitPlaneViewer({
                   setCompareZoom(2.5);
                 }
               }}
-              onInspect={(p) => setLightboxKey(p.key)}
+              onInspect={handleOpenLightbox}
               onDownload={handleDownload}
               onRemove={(key) => setCompareKeys((prev) => prev.filter((k) => k !== key))}
             />

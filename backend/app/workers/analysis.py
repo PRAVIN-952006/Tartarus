@@ -280,38 +280,87 @@ def _rename_secret_artifact(
     return candidate
 
 
+def _normalize_artifact_relpath(raw: str) -> str | None:
+    """Return a clean relative POSIX path or None if invalid."""
+    cleaned = raw.strip()
+    if not cleaned or PureWindowsPath(cleaned).drive:
+        return None
+    posix = PurePosixPath(cleaned.replace("\\", "/"))
+    if posix.is_absolute() or ".." in posix.parts or not posix.parts:
+        return None
+    return posix.as_posix()
+
+
+def _sanitize_files_with_map(
+    files: Any,
+    *,
+    result_dir: Path | None = None,
+    secret: str | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Sanitize artifact paths and return (safe_files, original_to_sanitized_map).
+
+    When ``secret`` appears in an artifact path, the file is renamed on disk
+    under ``result_dir`` and the mapping records the exact final relative path
+    so structured metadata (such as ``meta.views``) stays consistent with
+    ``ToolResult.files`` without weakening password redaction.
+    """
+    if not isinstance(files, list):
+        return [], {}
+    safe: list[str] = []
+    path_map: dict[str, str] = {}
+    for raw in files:
+        if not isinstance(raw, str):
+            continue
+        rel_str = _normalize_artifact_relpath(raw)
+        if rel_str is None:
+            continue
+        if rel_str in path_map:
+            safe.append(path_map[rel_str])
+            continue
+        posix = PurePosixPath(rel_str)
+        if secret and secret in rel_str:
+            redacted = _redact_path_segments(posix, secret)
+            if result_dir is not None:
+                redacted = _rename_secret_artifact(result_dir, posix, redacted)
+            final_rel = redacted.as_posix()
+        else:
+            final_rel = rel_str
+        path_map[rel_str] = final_rel
+        safe.append(final_rel)
+    return safe, path_map
+
+
 def _sanitize_files(
     files: Any,
     *,
     result_dir: Path | None = None,
     secret: str | None = None,
 ) -> list[str]:
-    """Keep only clean relative POSIX paths inside the submission result folder.
-
-    When ``secret`` appears in an artifact path, the file is renamed on disk
-    under ``result_dir`` and the redacted relative path is returned so links
-    remain valid without leaking the passphrase.
-    """
-    if not isinstance(files, list):
-        return []
-    safe: list[str] = []
-    for raw in files:
-        if not isinstance(raw, str):
-            continue
-        cleaned = raw.strip()
-        if not cleaned or PureWindowsPath(cleaned).drive:
-            continue
-        posix = PurePosixPath(cleaned.replace("\\", "/"))
-        if not posix.is_absolute() and ".." not in posix.parts and posix.parts:
-            rel_str = posix.as_posix()
-            if secret and secret in rel_str:
-                redacted = _redact_path_segments(posix, secret)
-                if result_dir is not None:
-                    redacted = _rename_secret_artifact(result_dir, posix, redacted)
-                safe.append(redacted.as_posix())
-            else:
-                safe.append(rel_str)
+    """Keep only clean relative POSIX paths inside the submission result folder."""
+    safe, _ = _sanitize_files_with_map(files, result_dir=result_dir, secret=secret)
     return safe
+
+
+def _redact_meta_with_artifact_map(
+    value: Any,
+    secret: str | None,
+    path_map: dict[str, str],
+) -> Any:
+    """Recursively redact secrets in meta while mapping known artifact paths."""
+    if isinstance(value, str):
+        if path_map:
+            norm = _normalize_artifact_relpath(value)
+            if norm is not None and norm in path_map:
+                return path_map[norm]
+        return _redact_secrets(value, secret)
+    if isinstance(value, list):
+        return [_redact_meta_with_artifact_map(item, secret, path_map) for item in value]
+    if isinstance(value, dict):
+        return {
+            _redact_secrets(k, secret): _redact_meta_with_artifact_map(v, secret, path_map)
+            for k, v in value.items()
+        }
+    return value
 
 
 def _build_context(
@@ -387,8 +436,17 @@ def _to_tool_result(
     else:
         summary = raw_summary.strip()[:500]
 
+    safe_files, path_map = _sanitize_files_with_map(
+        payload.get("files", []),
+        result_dir=result_dir,
+        secret=password,
+    )
     text_output = _redact_secrets(payload.get("output", ""), password)
-    meta = _redact_secrets(payload.get("meta", {}), password)
+    meta = _redact_meta_with_artifact_map(
+        payload.get("meta", {}),
+        password,
+        path_map,
+    )
 
     return ToolResult(
         submission_id=submission_id,
@@ -400,11 +458,7 @@ def _to_tool_result(
             "text": text_output if isinstance(text_output, str) else "",
             "meta": meta if isinstance(meta, dict) else {},
         },
-        files=_sanitize_files(
-            payload.get("files", []),
-            result_dir=result_dir,
-            secret=password,
-        ),
+        files=safe_files,
         duration_ms=max(0, duration_ms),
     )
 

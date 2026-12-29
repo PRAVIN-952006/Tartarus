@@ -163,6 +163,11 @@ export default function ResultPage() {
   };
 
   const handleSetDemoMode = (enabled) => {
+    if (enabled) {
+      setSubmission(null);
+      setErrorDetail('');
+      setTransientNotice('');
+    }
     const next = new URLSearchParams(searchParams);
     if (enabled) {
       next.set('demo', '1');
@@ -493,7 +498,31 @@ export default function ResultPage() {
           aria-labelledby="result-tab-overview"
           className="space-y-4"
         >
-          {submission?.results?.length > 0 ? (
+          {demoMode ? (
+            <div className="space-y-3 rounded-2xl border border-line bg-paper-raised p-6">
+              <h2 className="font-sans text-lg font-semibold text-ink">Demo mode active</h2>
+              <p className="max-w-2xl text-sm text-ink-muted">
+                You are viewing generated sample bit-plane data. Real submission results are hidden
+                while demo mode is enabled.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleSelectTab('bit-planes')}
+                  className="btn btn-primary btn-sm"
+                >
+                  Open Bit Planes
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSetDemoMode(false)}
+                  className="btn btn-ghost btn-sm"
+                >
+                  Exit Demo Mode
+                </button>
+              </div>
+            </div>
+          ) : submission?.results?.length > 0 ? (
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               {submission.results.map((result) => (
                 <article
