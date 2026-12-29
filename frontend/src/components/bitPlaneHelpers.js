@@ -145,11 +145,19 @@ function extractViewsMap(toolResult, explicitViews) {
     }
     const inferred = {};
     for (const [key, candidates] of grouped.entries()) {
-      // Shallowest path (e.g. bitplanes/r_bit_0.png) is full-res; deeper nested paths are previews.
       candidates.sort((a, b) => a.depth - b.depth);
-      const fullEntry = candidates[0];
-      const previewEntry = candidates.find((c) => c.depth > fullEntry.depth) || fullEntry;
-      inferred[key] = { full: fullEntry.filePath, preview: previewEntry.filePath };
+      const isPreviewCandidate = (c) => /(?:^|\/)previews?\//i.test(c.filePath) || c.depth > 2;
+      const fullCandidates = candidates.filter((c) => !isPreviewCandidate(c));
+      const previewCandidates = candidates.filter((c) => isPreviewCandidate(c));
+
+      if (fullCandidates.length > 0) {
+        const fullEntry = fullCandidates[0];
+        const previewEntry = previewCandidates[0] || fullEntry;
+        inferred[key] = { full: fullEntry.filePath, preview: previewEntry.filePath };
+      } else if (previewCandidates.length > 0) {
+        // Never promote an unverified preview-only path to full resolution.
+        inferred[key] = { full: null, preview: previewCandidates[0].filePath };
+      }
     }
     if (Object.keys(inferred).length > 0) return inferred;
   }
@@ -204,10 +212,21 @@ export function resolveCanonicalMap(rawMap, canonicalKeys = ALL_CANONICAL_VIEW_K
 
   if (redactedEntries.length === 0) return resolved;
 
+  const canonicalMatchesByRaw = new Map(
+    redactedEntries.map((entry) => [
+      entry.rawKey,
+      remainingCanonical.filter((key) => entry.pattern.test(key)),
+    ]),
+  );
+
   for (const key of remainingCanonical) {
     const matches = redactedEntries.filter(({ pattern }) => pattern.test(key));
     if (matches.length === 1) {
-      resolved[key] = rawMap[matches[0].rawKey];
+      const matchedRawKey = matches[0].rawKey;
+      const reverseMatches = canonicalMatchesByRaw.get(matchedRawKey) || [];
+      if (reverseMatches.length === 1 && reverseMatches[0] === key) {
+        resolved[key] = rawMap[matchedRawKey];
+      }
     }
   }
 

@@ -280,15 +280,31 @@ def _redact_secrets(value: Any, secret: str | None) -> Any:
 
 
 def _redact_path_segments(posix: PurePosixPath, secret: str) -> PurePosixPath:
-    """Replace occurrences of ``secret`` in every path segment with safe text."""
+    """Replace occurrences of ``secret`` across the full relative path and each segment."""
     token = _safe_redaction_placeholder(secret, bracketed=False)
+    rel = posix.as_posix()
+    for _ in range(5):
+        if secret not in rel:
+            break
+        rel = rel.replace(secret, token)
+
     parts: list[str] = []
-    for part in posix.parts:
-        replaced = part.replace(secret, token)
-        if replaced in {"", ".", ".."}:
-            replaced = token
-        parts.append(replaced)
-    return PurePosixPath(*parts)
+    for raw_part in rel.split("/"):
+        if not raw_part:
+            continue
+        part = raw_part.replace(secret, token)
+        if part in {"", ".", ".."}:
+            part = token
+        parts.append(part)
+
+    if not parts:
+        parts = [token]
+
+    result = PurePosixPath(*parts)
+    if secret in result.as_posix():
+        flat = token.join(parts).replace(secret, token)
+        result = PurePosixPath(flat if flat and flat not in {".", ".."} else token)
+    return result
 
 
 def _rename_secret_artifact(

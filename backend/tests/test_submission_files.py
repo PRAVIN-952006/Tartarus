@@ -246,7 +246,19 @@ def _assert_secret_absent_from_values(value, secret: str) -> None:
 
 @pytest.mark.parametrize(
     "secret",
-    ["bitplanes", "bit", "0", "png", "views", "full", "preview", "i", "e"],
+    [
+        "bitplanes",
+        "bit",
+        "0",
+        "png",
+        "views",
+        "full",
+        "preview",
+        "i",
+        "e",
+        "bitplanes/r_bit_0",
+        "bitplanes/previews",
+    ],
 )
 def test_password_redaction_keeps_meta_views_consistent_with_artifacts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, secret: str
@@ -262,7 +274,7 @@ def test_password_redaction_keeps_meta_views_consistent_with_artifacts(
     # distinct full-resolution (4097x16) and downscaled preview PNGs.
     Image.new("RGBA", (4097, 16), (171, 205, 239, 255)).save(img_path, format="PNG")
 
-    sub_id = f"sub-redacted-{secret}"
+    sub_id = f"sub-redacted-{secret.replace('/', '_')}"
     now = datetime.now(UTC)
     submission = Submission(
         id=sub_id,
@@ -351,5 +363,92 @@ def test_password_redaction_keeps_meta_views_consistent_with_artifacts(
             with Image.open(io.BytesIO(prev_res.content)) as prev_im:
                 assert prev_im.size[0] < 4097
                 assert prev_im.size[1] >= 1
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_cross_segment_passphrase_redacts_dir_and_name_in_files_and_meta(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Passphrase containing '/' (e.g. 'dir/name') must redact 'dir/name.png' on disk and in meta."""
+    upload_dir = tmp_path / "uploads"
+    results_root = tmp_path / "results"
+    upload_dir.mkdir()
+    results_root.mkdir()
+
+    sha = "c" * 64
+    img_path = upload_dir / f"{sha}.bin"
+    Image.new("RGBA", (16, 16), (10, 20, 30, 255)).save(img_path, format="PNG")
+
+    sub_id = "sub-cross-segment"
+    now = datetime.now(UTC)
+    submission = Submission(
+        id=sub_id,
+        filename="sample.png",
+        mime="image/png",
+        size=img_path.stat().st_size,
+        sha256=sha,
+        encrypted_password="encrypted-placeholder",
+        status="queued",
+        planned_analyzers=1,
+        created_at=now,
+        expires_at=now + timedelta(hours=1),
+    )
+
+    submissions_repo = FakeSubmissionRepository({sub_id: submission})
+    tools_repo = FakeToolResultRepository({})
+
+    class _DirNameAnalyzer:
+        name = "custom_dir_name"
+        label = "Custom Dir Name"
+        supported_mimes = frozenset({"image/*"})
+        deep_only = False
+        needs_password = False
+        timeout = 5.0
+
+    def _runner(analyzer, ctx, timeout):
+        target = ctx.result_dir / "dir" / "name.png"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGBA", (16, 16), (255, 0, 0, 255)).save(target, format="PNG")
+        return {
+            "status": "ok",
+            "summary": "Generated dir/name.png",
+            "output": "Artifact at dir/name.png",
+            "files": ["dir/name.png"],
+            "meta": {"views": {"r_bit_0": {"full": "dir/name.png", "preview": "dir/name.png"}}},
+        }
+
+    asyncio.run(
+        process_submission(
+            sub_id,
+            submissions_repo,
+            tools_repo,
+            context_factory=AnalyzerContext,
+            analyzers=[_DirNameAnalyzer()],
+            upload_dir=upload_dir,
+            results_root=results_root,
+            runner=_runner,
+            password_decryptor=lambda _: "dir/name",
+        )
+    )
+
+    saved = tools_repo.by_submission[sub_id][0]
+    assert len(saved.files) == 1
+    redacted_rel = saved.files[0]
+    assert "dir/name" not in redacted_rel
+    assert saved.output["meta"]["views"]["r_bit_0"]["full"] == redacted_rel
+    assert saved.output["meta"]["views"]["r_bit_0"]["preview"] == redacted_rel
+    assert not (results_root / sub_id / "dir" / "name.png").exists()
+    assert (results_root / sub_id / redacted_rel).is_file()
+
+    monkeypatch.setattr(settings, "upload_dir", str(upload_dir))
+    monkeypatch.setattr(settings, "results_dir", str(results_root))
+    app.dependency_overrides[get_submission_repository] = lambda: submissions_repo
+    app.dependency_overrides[get_tool_result_repository] = lambda: tools_repo
+    try:
+        client = TestClient(app)
+        res = client.get(f"/api/submissions/{sub_id}/files/{redacted_rel}")
+        assert res.status_code == 200
+        assert res.headers["content-type"] == "image/png"
     finally:
         app.dependency_overrides.clear()
