@@ -106,13 +106,13 @@ def artifact_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     app.dependency_overrides[get_submission_repository] = lambda: submissions_repo
     app.dependency_overrides[get_tool_result_repository] = lambda: tools_repo
     try:
-        yield TestClient(app), sub_id, expired_id, sub_result_dir
+        yield TestClient(app), sub_id, expired_id, sub_result_dir, submissions_repo
     finally:
         app.dependency_overrides.clear()
 
 
 def test_serves_real_bitplane_and_remap_artifacts(artifact_client):
-    client, sub_id, _, _ = artifact_client
+    client, sub_id, _, _, _ = artifact_client
 
     res = client.get(f"/api/submissions/{sub_id}/files/bitplanes/r_bit_0.png")
     assert res.status_code == 200
@@ -126,7 +126,7 @@ def test_serves_real_bitplane_and_remap_artifacts(artifact_client):
 
 
 def test_rejects_unknown_and_expired_submissions(artifact_client):
-    client, _, expired_id, _ = artifact_client
+    client, _, expired_id, _, _ = artifact_client
 
     missing = client.get("/api/submissions/does-not-exist/files/bitplanes/r_bit_0.png")
     assert missing.status_code == 404
@@ -136,7 +136,7 @@ def test_rejects_unknown_and_expired_submissions(artifact_client):
 
 
 def test_rejects_path_traversal_and_undeclared_files(artifact_client):
-    client, sub_id, _, sub_result_dir = artifact_client
+    client, sub_id, _, sub_result_dir, _ = artifact_client
 
     traversal = client.get(f"/api/submissions/{sub_id}/files/bitplanes/../../secret.txt")
     assert traversal.status_code in {400, 404}
@@ -154,9 +154,10 @@ def test_rejects_path_traversal_and_undeclared_files(artifact_client):
 
 
 def test_artifact_response_disallows_stale_cache_after_expiry(artifact_client):
-    client, sub_id, expired_id, _ = artifact_client
+    client, sub_id, _, _, submissions_repo = artifact_client
+    url = f"/api/submissions/{sub_id}/files/bitplanes/r_bit_0.png"
 
-    res = client.get(f"/api/submissions/{sub_id}/files/bitplanes/r_bit_0.png")
+    res = client.get(url)
     assert res.status_code == 200
     cache_control = res.headers.get("cache-control", "").lower()
     assert "no-cache" in cache_control
@@ -165,8 +166,12 @@ def test_artifact_response_disallows_stale_cache_after_expiry(artifact_client):
 
     etag = res.headers.get("etag")
     headers = {"If-None-Match": etag} if etag else {}
-    expired = client.get(
-        f"/api/submissions/{expired_id}/files/bitplanes/r_bit_0.png",
-        headers=headers,
-    )
+    if etag:
+        revalidated = client.get(url, headers=headers)
+        assert revalidated.status_code in {200, 304}
+
+    # Expire the exact same submission and verify conditional revalidation returns 410
+    submission = submissions_repo.items[sub_id]
+    submission.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    expired = client.get(url, headers=headers)
     assert expired.status_code == 410
