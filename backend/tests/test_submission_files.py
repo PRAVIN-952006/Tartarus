@@ -411,7 +411,7 @@ def test_cross_segment_passphrase_redacts_dir_and_name_in_files_and_meta(
         target.parent.mkdir(parents=True, exist_ok=True)
         Image.new("RGBA", (16, 16), (255, 0, 0, 255)).save(target, format="PNG")
         return {
-            "status": "ok",
+            "status": "found",
             "summary": "Generated dir/name.png",
             "output": "Artifact at dir/name.png",
             "files": ["dir/name.png"],
@@ -433,6 +433,7 @@ def test_cross_segment_passphrase_redacts_dir_and_name_in_files_and_meta(
     )
 
     saved = tools_repo.by_submission[sub_id][0]
+    assert saved.status == "ok"
     assert len(saved.files) == 1
     redacted_rel = saved.files[0]
     assert "dir/name" not in redacted_rel

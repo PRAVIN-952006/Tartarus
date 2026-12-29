@@ -512,6 +512,15 @@ export function renderSamplePlaneDataUrl(key) {
  * Never falls back to generated samples for real submissions and never opens
  * a failed URL directly; throws a descriptive Error so the UI can display it.
  */
+export function buildDownloadFilename(plane, submissionId, isPreviewFallback = false) {
+  const prefix = submissionId ? `${submissionId.replace(/[^a-zA-Z0-9_-]/g, '')}-` : 'tartarus-';
+  const samplePrefix = plane?.isSample ? 'demo-' : '';
+  const baseFilename = isPreviewFallback
+    ? plane.filename.replace(/\.png$/i, '-preview.png')
+    : plane.filename;
+  return `${samplePrefix}${prefix}${baseFilename}`;
+}
+
 export async function downloadPlaneImage(plane, submissionId) {
   if (!plane) {
     throw new Error('No bit plane selected for download.');
@@ -526,11 +535,7 @@ export async function downloadPlaneImage(plane, submissionId) {
     throw new Error(`Artifact is unavailable for ${plane.title}.`);
   }
 
-  const prefix = submissionId ? `${submissionId.replace(/[^a-zA-Z0-9_-]/g, '')}-` : 'tartarus-';
-  const baseFilename = isPreviewFallback
-    ? plane.filename.replace(/\.png$/i, '-preview.png')
-    : plane.filename;
-  const downloadName = `${prefix}${baseFilename}`;
+  const downloadName = buildDownloadFilename(plane, submissionId, isPreviewFallback);
 
   const triggerAnchor = (href) => {
     const link = document.createElement('a');

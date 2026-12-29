@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { buildPlaneCatalog, resolveCanonicalMap } from './bitPlaneHelpers.js';
+import { buildDownloadFilename, buildPlaneCatalog, resolveCanonicalMap } from './bitPlaneHelpers.js';
 
 test('preview-only file without structured metadata is not labelled full resolution', () => {
   const catalog = buildPlaneCatalog({
@@ -62,4 +62,19 @@ test('unambiguous r_bit_[redacted] maps strictly 1-to-1 when bits 1..7 are prese
   const resolved = resolveCanonicalMap(raw);
   assert.deepEqual(resolved.r_bit_0, { full: 'bitplanes/r_bit_redacted.png' });
   assert.deepEqual(resolved.r_bit_7, { full: 'bitplanes/r_bit_7.png' });
+});
+
+test('demo downloads include demo- prefix while real and preview downloads stay distinct', () => {
+  assert.equal(
+    buildDownloadFilename({ filename: 'r_bit_0.png', isSample: true }, 'sub123', false),
+    'demo-sub123-r_bit_0.png',
+  );
+  assert.equal(
+    buildDownloadFilename({ filename: 'r_bit_0.png', isSample: false }, 'sub123', false),
+    'sub123-r_bit_0.png',
+  );
+  assert.equal(
+    buildDownloadFilename({ filename: 'r_bit_0.png', isSample: false }, 'sub123', true),
+    'sub123-r_bit_0-preview.png',
+  );
 });
