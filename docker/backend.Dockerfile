@@ -11,7 +11,7 @@ RUN pip install --no-cache-dir uv
 # CLI tools used by the analyzers
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-       file libimage-exiftool-perl binutils binwalk foremost steghide pngcheck ruby \
+       file libimage-exiftool-perl binutils binwalk foremost steghide outguess pngcheck ruby \
     && gem install zsteg --no-document \
     && rm -rf /var/lib/apt/lists/*
 
