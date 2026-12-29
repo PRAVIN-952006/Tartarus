@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeftRight,
   Check,
   ChevronLeft,
@@ -7,7 +8,10 @@ import {
   Columns2,
   Download,
   Grid2x2,
+  ImageOff,
+  Loader2,
   Maximize2,
+  RefreshCw,
   RotateCcw,
   X,
   ZoomIn,
@@ -15,6 +19,7 @@ import {
 } from 'lucide-react';
 import {
   CHANNEL_GROUPS,
+  appendRetryParam,
   buildPlaneCatalog,
   downloadPlaneImage,
   renderSamplePlaneDataUrl,
@@ -37,11 +42,14 @@ function clampZoom(value) {
   return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(value * 100) / 100));
 }
 
-function getPlaneSrc(plane, preferFull = false) {
+function getPlaneSrc(plane, preferFull = false, retryCount = 0) {
   if (!plane) return '';
+  if (plane.isSample) {
+    return renderSamplePlaneDataUrl(plane.key);
+  }
   const remote = preferFull ? plane.fullSrc || plane.previewSrc : plane.previewSrc || plane.fullSrc;
-  if (remote) return remote;
-  return renderSamplePlaneDataUrl(plane.key);
+  if (!remote) return '';
+  return appendRetryParam(remote, retryCount);
 }
 
 function PlaneTile({
@@ -49,13 +57,15 @@ function PlaneTile({
   compareSlot,
   compareMode,
   pixelated,
+  isDownloading,
   onSelect,
   onDownload,
 }) {
   const cardRef = useRef(null);
   const [inView, setInView] = useState(() => typeof IntersectionObserver === 'undefined');
   const [loaded, setLoaded] = useState(false);
-  const [useFallback, setUseFallback] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
 
   useEffect(() => {
     if (inView) return undefined;
@@ -77,11 +87,19 @@ function PlaneTile({
   }, [inView]);
 
   const imgSrc = useMemo(() => {
-    if (!inView) return '';
-    return useFallback ? renderSamplePlaneDataUrl(plane.key) : getPlaneSrc(plane, false);
-  }, [inView, plane, useFallback]);
+    if (!inView || !plane.available) return '';
+    return getPlaneSrc(plane, false, retryCount);
+  }, [inView, plane, retryCount]);
+
+  const handleRetry = (e) => {
+    e.stopPropagation();
+    setLoadFailed(false);
+    setLoaded(false);
+    setRetryCount((count) => count + 1);
+  };
 
   const isSelected = Boolean(compareSlot);
+  const downloadDisabled = !plane.available || isDownloading;
 
   return (
     <div
@@ -104,22 +122,43 @@ function PlaneTile({
         className="flex flex-1 flex-col text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-crimson"
       >
         <div className="relative aspect-[7/5] w-full overflow-hidden bg-paper-high">
-          {inView && imgSrc ? (
-            <img
-              src={imgSrc}
-              alt={plane.title}
-              loading="lazy"
-              decoding="async"
-              onLoad={() => setLoaded(true)}
-              onError={() => {
-                if (!useFallback) setUseFallback(true);
-                setLoaded(true);
-              }}
-              style={{ imageRendering: pixelated ? 'pixelated' : 'auto' }}
-              className={`h-full w-full object-contain transition-opacity duration-200 ${
-                loaded ? 'opacity-100' : 'opacity-0'
-              }`}
-            />
+          {!plane.available ? (
+            <div className="flex h-full w-full flex-col items-center justify-center gap-1 p-2 text-center text-ink-muted">
+              <ImageOff className="h-5 w-5 opacity-70" aria-hidden="true" />
+              <span className="font-mono text-[10px] font-semibold uppercase tracking-wide">
+                Unavailable
+              </span>
+            </div>
+          ) : loadFailed ? (
+            <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 p-2 text-center">
+              <AlertTriangle className="h-4 w-4 text-crimson" aria-hidden="true" />
+              <span className="text-[11px] font-medium text-ink">Failed to load</span>
+            </div>
+          ) : inView && imgSrc ? (
+            <>
+              {!loaded && (
+                <div className="absolute inset-0 animate-pulse bg-paper-high" aria-hidden="true" />
+              )}
+              <img
+                key={`${plane.key}-${retryCount}`}
+                src={imgSrc}
+                alt={plane.title}
+                loading="lazy"
+                decoding="async"
+                onLoad={() => {
+                  setLoaded(true);
+                  setLoadFailed(false);
+                }}
+                onError={() => {
+                  setLoaded(true);
+                  setLoadFailed(true);
+                }}
+                style={{ imageRendering: pixelated ? 'pixelated' : 'auto' }}
+                className={`h-full w-full object-contain transition-opacity duration-200 ${
+                  loaded ? 'opacity-100' : 'opacity-0'
+                }`}
+              />
+            </>
           ) : (
             <div className="h-full w-full animate-pulse bg-paper-high" aria-hidden="true" />
           )}
@@ -142,27 +181,62 @@ function PlaneTile({
           <div className="min-w-0">
             <p className="truncate font-mono text-xs font-semibold text-ink">{plane.label}</p>
             <p className="truncate text-[11px] text-ink-muted">
-              {plane.onesRatio !== null
-                ? `${Math.round(plane.onesRatio * 100)}% white`
-                : plane.bit !== null
-                  ? `Bit ${plane.bit}`
-                  : plane.subtitle}
+              {!plane.available
+                ? 'Artifact missing'
+                : loadFailed
+                  ? 'Thumbnail error'
+                  : plane.onesRatio !== null
+                    ? `${Math.round(plane.onesRatio * 100)}% white`
+                    : plane.bit !== null
+                      ? `Bit ${plane.bit}`
+                      : plane.subtitle}
             </p>
           </div>
         </div>
       </button>
 
+      {loadFailed && plane.available && (
+        <button
+          type="button"
+          onClick={handleRetry}
+          aria-label={`Retry loading ${plane.title}`}
+          className="absolute top-1.5 right-1.5 inline-flex cursor-pointer items-center gap-1 rounded-md border border-line bg-paper/95 px-2 py-1 font-mono text-[10px] font-semibold text-ink shadow-xs transition-colors hover:border-crimson hover:text-crimson focus-visible:outline-2 focus-visible:outline-crimson"
+        >
+          <RefreshCw className="h-3 w-3" aria-hidden="true" />
+          Retry
+        </button>
+      )}
+
       <button
         type="button"
+        disabled={downloadDisabled}
         onClick={(e) => {
           e.stopPropagation();
           onDownload(plane);
         }}
-        title={`Download ${plane.title}`}
-        aria-label={`Download ${plane.title}`}
-        className="absolute right-1.5 bottom-1.5 inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-transparent text-ink-muted transition-colors hover:border-line hover:bg-paper-high hover:text-ink focus-visible:outline-2 focus-visible:outline-crimson"
+        title={
+          !plane.available
+            ? `Artifact unavailable for ${plane.title}`
+            : isDownloading
+              ? `Downloading ${plane.title}…`
+              : `Download ${plane.title}`
+        }
+        aria-label={
+          !plane.available
+            ? `Download unavailable for ${plane.title}`
+            : `Download ${plane.title}`
+        }
+        className={`absolute right-1.5 bottom-1.5 inline-flex h-7 w-7 items-center justify-center rounded-lg border border-transparent transition-colors focus-visible:outline-2 focus-visible:outline-crimson ${
+          downloadDisabled
+            ? 'cursor-not-allowed text-ink-muted/40'
+            : 'cursor-pointer text-ink-muted hover:border-line hover:bg-paper-high hover:text-ink'
+        }`}
       >
-        <Download className="h-3.5 w-3.5" aria-hidden="true" />
+        {isDownloading ? (
+          <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+        ) : (
+          <Download className="h-3.5 w-3.5" aria-hidden="true" />
+        )}
       </button>
     </div>
   );
@@ -174,6 +248,7 @@ function CompareViewport({
   zoom,
   pan,
   pixelated,
+  isDownloading,
   onPanStart,
   onPanMove,
   onPanEnd,
@@ -184,7 +259,13 @@ function CompareViewport({
   onRemove,
 }) {
   const stageRef = useRef(null);
-  const src = useMemo(() => (plane ? getPlaneSrc(plane, true) : ''), [plane]);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
+
+  const src = useMemo(
+    () => (plane && plane.available ? getPlaneSrc(plane, true, retryCount) : ''),
+    [plane, retryCount],
+  );
 
   useEffect(() => {
     const node = stageRef.current;
@@ -210,6 +291,8 @@ function CompareViewport({
       </div>
     );
   }
+
+  const downloadDisabled = !plane.available || isDownloading;
 
   return (
     <div className="flex flex-col overflow-hidden rounded-xl border border-line bg-paper-raised">
@@ -240,12 +323,25 @@ function CompareViewport({
           </button>
           <button
             type="button"
+            disabled={downloadDisabled}
             onClick={() => onDownload(plane)}
-            title={`Download ${plane.title}`}
-            aria-label={`Download ${plane.title}`}
-            className="btn btn-ghost btn-sm h-7 px-2"
+            title={
+              !plane.available
+                ? `Artifact unavailable for ${plane.title}`
+                : `Download ${plane.title}`
+            }
+            aria-label={
+              !plane.available
+                ? `Download unavailable for ${plane.title}`
+                : `Download ${plane.title}`
+            }
+            className="btn btn-ghost btn-sm h-7 px-2 disabled:cursor-not-allowed disabled:opacity-40"
           >
-            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            {isDownloading ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
           </button>
           <button
             type="button"
@@ -261,24 +357,50 @@ function CompareViewport({
 
       <div
         ref={stageRef}
-        onPointerDown={onPanStart}
-        onPointerMove={onPanMove}
-        onPointerUp={onPanEnd}
-        onPointerCancel={onPanEnd}
-        onDoubleClick={onDoubleClickZoom}
+        onPointerDown={plane.available && !loadFailed ? onPanStart : undefined}
+        onPointerMove={plane.available && !loadFailed ? onPanMove : undefined}
+        onPointerUp={plane.available && !loadFailed ? onPanEnd : undefined}
+        onPointerCancel={plane.available && !loadFailed ? onPanEnd : undefined}
+        onDoubleClick={plane.available && !loadFailed ? onDoubleClickZoom : undefined}
         className="relative flex h-[240px] touch-none items-center justify-center overflow-hidden bg-paper select-none sm:h-[300px]"
-        style={{ cursor: zoom > 1 ? 'grab' : 'default' }}
+        style={{ cursor: plane.available && !loadFailed && zoom > 1 ? 'grab' : 'default' }}
       >
-        <img
-          src={src}
-          alt={plane.title}
-          draggable={false}
-          style={{
-            transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
-            imageRendering: pixelated ? 'pixelated' : 'auto',
-          }}
-          className="max-h-full max-w-full object-contain transition-transform duration-75 will-change-transform"
-        />
+        {!plane.available ? (
+          <div className="flex flex-col items-center gap-2 p-4 text-center text-ink-muted">
+            <ImageOff className="h-6 w-6 opacity-70" aria-hidden="true" />
+            <p className="text-xs font-medium text-ink">Artifact unavailable</p>
+            <p className="max-w-xs text-[11px]">No file URL was returned for {plane.title}.</p>
+          </div>
+        ) : loadFailed ? (
+          <div className="flex flex-col items-center gap-2 p-4 text-center">
+            <AlertTriangle className="h-5 w-5 text-crimson" aria-hidden="true" />
+            <p className="text-xs font-medium text-ink">Failed to load {plane.title}</p>
+            <button
+              type="button"
+              onClick={() => {
+                setLoadFailed(false);
+                setRetryCount((c) => c + 1);
+              }}
+              className="btn btn-outline btn-sm"
+            >
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              Retry
+            </button>
+          </div>
+        ) : (
+          <img
+            key={`${plane.key}-${retryCount}`}
+            src={src}
+            alt={plane.title}
+            draggable={false}
+            onError={() => setLoadFailed(true)}
+            style={{
+              transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+              imageRendering: pixelated ? 'pixelated' : 'auto',
+            }}
+            className="max-h-full max-w-full object-contain transition-transform duration-75 will-change-transform"
+          />
+        )}
       </div>
     </div>
   );
@@ -288,6 +410,9 @@ function LightboxModal({
   planes,
   activeIndex,
   pixelated,
+  downloadingKey,
+  downloadError,
+  onDismissDownloadError,
   onTogglePixelated,
   onNavigate,
   onClose,
@@ -298,12 +423,17 @@ function LightboxModal({
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
 
   const stageRef = useRef(null);
   const dragOriginRef = useRef(null);
   const closeBtnRef = useRef(null);
 
-  const fullSrc = useMemo(() => getPlaneSrc(plane, true), [plane]);
+  const fullSrc = useMemo(
+    () => (plane && plane.available ? getPlaneSrc(plane, true, retryCount) : ''),
+    [plane, retryCount],
+  );
 
   const resetView = useCallback(() => {
     setZoom(1);
@@ -324,15 +454,18 @@ function LightboxModal({
 
   const goPrev = useCallback(() => {
     resetView();
+    setLoadFailed(false);
+    setRetryCount(0);
     onNavigate((activeIndex - 1 + planes.length) % planes.length);
   }, [activeIndex, onNavigate, planes.length, resetView]);
 
   const goNext = useCallback(() => {
     resetView();
+    setLoadFailed(false);
+    setRetryCount(0);
     onNavigate((activeIndex + 1) % planes.length);
   }, [activeIndex, onNavigate, planes.length, resetView]);
 
-  // Lock background scroll and focus close button on mount
   useEffect(() => {
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
@@ -342,7 +475,6 @@ function LightboxModal({
     };
   }, []);
 
-  // Keyboard navigation: Escape, Left/Right arrows, +/-, 0
   useEffect(() => {
     const onKeyDown = (e) => {
       if (e.key === 'Escape') {
@@ -370,7 +502,6 @@ function LightboxModal({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [goNext, goPrev, onClose, resetView, zoomIn, zoomOut]);
 
-  // Wheel zoom on the lightbox stage
   useEffect(() => {
     const node = stageRef.current;
     if (!node) return undefined;
@@ -391,6 +522,7 @@ function LightboxModal({
   }, []);
 
   const handlePointerDown = (e) => {
+    if (!plane?.available || loadFailed) return;
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     dragOriginRef.current = { x: e.clientX - pan.x, y: e.clientY - pan.y };
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -411,6 +543,7 @@ function LightboxModal({
   };
 
   const handleDoubleClick = () => {
+    if (!plane?.available || loadFailed) return;
     if (zoom > 1.05) {
       resetView();
     } else {
@@ -419,6 +552,9 @@ function LightboxModal({
   };
 
   if (!plane) return null;
+
+  const isDownloading = downloadingKey === plane.key;
+  const downloadDisabled = !plane.available || isDownloading;
 
   return (
     <div
@@ -434,7 +570,10 @@ function LightboxModal({
             {plane.label}
           </span>
           <div className="min-w-0">
-            <h3 id="bitplane-lightbox-title" className="truncate font-sans text-sm font-semibold text-ink sm:text-base">
+            <h3
+              id="bitplane-lightbox-title"
+              className="truncate font-sans text-sm font-semibold text-ink sm:text-base"
+            >
               {plane.title}
             </h3>
             <p className="truncate font-mono text-[11px] text-ink-muted">
@@ -502,11 +641,19 @@ function LightboxModal({
 
           <button
             type="button"
+            disabled={downloadDisabled}
             onClick={() => onDownload(plane)}
-            className="btn btn-primary btn-sm h-8"
+            title={!plane.available ? 'Artifact unavailable' : `Download ${plane.title}`}
+            className="btn btn-primary btn-sm h-8 disabled:cursor-not-allowed disabled:opacity-45"
           >
-            <Download className="h-3.5 w-3.5" aria-hidden="true" />
-            <span className="hidden sm:inline">Download</span>
+            {isDownloading ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            <span className="hidden sm:inline">
+              {!plane.available ? 'Unavailable' : isDownloading ? 'Downloading…' : 'Download'}
+            </span>
           </button>
 
           <button
@@ -521,6 +668,39 @@ function LightboxModal({
           </button>
         </div>
       </div>
+
+      {/* Visible Download Error Inside Lightbox */}
+      {downloadError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-crimson/30 bg-crimson/10 px-4 py-2 text-xs text-ink"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-crimson" aria-hidden="true" />
+            <span>{downloadError.message}</span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            {downloadError.plane?.available && (
+              <button
+                type="button"
+                onClick={() => onDownload(downloadError.plane)}
+                className="btn btn-outline btn-sm h-7 px-2"
+              >
+                <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                Retry
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onDismissDownloadError}
+              aria-label="Dismiss download error"
+              className="btn btn-ghost btn-sm h-7 px-2"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Interactive Pan/Zoom Stage */}
       <div className="relative flex flex-1 overflow-hidden">
@@ -542,18 +722,53 @@ function LightboxModal({
           onPointerCancel={handlePointerEnd}
           onDoubleClick={handleDoubleClick}
           className="flex h-full w-full touch-none items-center justify-center overflow-hidden p-6 select-none sm:p-12"
-          style={{ cursor: dragging ? 'grabbing' : 'grab' }}
+          style={{
+            cursor: !plane.available || loadFailed ? 'default' : dragging ? 'grabbing' : 'grab',
+          }}
         >
-          <img
-            src={fullSrc}
-            alt={plane.title}
-            draggable={false}
-            style={{
-              transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
-              imageRendering: pixelated ? 'pixelated' : 'auto',
-            }}
-            className="max-h-full max-w-full rounded border border-line/60 bg-paper-high object-contain shadow-md will-change-transform"
-          />
+          {!plane.available ? (
+            <div className="flex max-w-sm flex-col items-center gap-2 rounded-2xl border border-line bg-paper-raised p-6 text-center">
+              <ImageOff className="h-8 w-8 text-ink-muted" aria-hidden="true" />
+              <p className="text-sm font-semibold text-ink">Artifact unavailable</p>
+              <p className="text-xs text-ink-muted">
+                The analyzer did not provide an image file for {plane.title}.
+              </p>
+            </div>
+          ) : loadFailed ? (
+            <div className="flex max-w-sm flex-col items-center gap-3 rounded-2xl border border-crimson/40 bg-paper-raised p-6 text-center">
+              <AlertTriangle className="h-7 w-7 text-crimson" aria-hidden="true" />
+              <div className="space-y-1">
+                <p className="text-sm font-semibold text-ink">Could not load full-resolution image</p>
+                <p className="text-xs text-ink-muted">
+                  The artifact request for {plane.title} failed. Check the backend server or retry.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setLoadFailed(false);
+                  setRetryCount((c) => c + 1);
+                }}
+                className="btn btn-outline btn-sm"
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                Retry image
+              </button>
+            </div>
+          ) : (
+            <img
+              key={`${plane.key}-${retryCount}`}
+              src={fullSrc}
+              alt={plane.title}
+              draggable={false}
+              onError={() => setLoadFailed(true)}
+              style={{
+                transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+                imageRendering: pixelated ? 'pixelated' : 'auto',
+              }}
+              className="max-h-full max-w-full rounded border border-line/60 bg-paper-high object-contain shadow-lg transition-transform duration-75 will-change-transform"
+            />
+          )}
         </div>
 
         <button
@@ -569,24 +784,30 @@ function LightboxModal({
 
       {/* Footer Hint Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-paper-raised px-4 py-2 text-xs text-ink-muted">
-        <span>{plane.subtitle}</span>
-        <span className="hidden font-mono text-[11px] sm:inline">
-          ← → Navigate · + / - Zoom · Drag Pan · Double-click Toggle Zoom · 0 Reset · Esc Close
-        </span>
+        <span>Drag to pan · Scroll or double-click to zoom</span>
+        <span className="font-mono text-[11px]">← / → navigate · + / - zoom · 0 reset · Esc close</span>
       </div>
     </div>
   );
 }
 
+/**
+ * Interactive Bit-Plane Viewer Gallery.
+ * Displays 32 channel bit planes (R, G, B, A × Bit 7..0) and 5 colour remaps/LSB views
+ * with lazy loading, zoom/pan lightbox, side-by-side compare mode, and individual downloads.
+ * Sample images are strictly opt-in via demoMode; real submissions show explicit error/retry states.
+ */
 export default function BitPlaneViewer({
   toolResult = null,
   views = null,
   submissionId = '',
   fileBaseUrl = '',
+  demoMode = false,
+  onExitDemo = null,
 }) {
   const catalog = useMemo(
-    () => buildPlaneCatalog({ toolResult, views, submissionId, fileBaseUrl }),
-    [toolResult, views, submissionId, fileBaseUrl],
+    () => buildPlaneCatalog({ toolResult, views, submissionId, fileBaseUrl, demoMode }),
+    [toolResult, views, submissionId, fileBaseUrl, demoMode],
   );
 
   const [activeFilter, setActiveFilter] = useState('all');
@@ -596,6 +817,8 @@ export default function BitPlaneViewer({
   const [compareZoom, setCompareZoom] = useState(1);
   const [comparePan, setComparePan] = useState({ x: 0, y: 0 });
   const [lightboxKey, setLightboxKey] = useState(null);
+  const [downloadingKey, setDownloadingKey] = useState(null);
+  const [downloadError, setDownloadError] = useState(null);
 
   const compareDragRef = useRef(null);
   const lastTriggerRef = useRef(null);
@@ -608,82 +831,93 @@ export default function BitPlaneViewer({
     return map;
   }, [catalog.items]);
 
-  const visiblePlanes = useMemo(() => {
-    if (activeFilter === 'all') return catalog.items;
-    return catalog.items.filter((item) => item.group === activeFilter);
-  }, [activeFilter, catalog.items]);
-
   const lightboxIndex = useMemo(() => {
     if (!lightboxKey) return -1;
-    const idx = visiblePlanes.findIndex((p) => p.key === lightboxKey);
-    if (idx !== -1) return idx;
-    return catalog.items.findIndex((p) => p.key === lightboxKey);
-  }, [catalog.items, lightboxKey, visiblePlanes]);
+    return catalog.items.findIndex((item) => item.key === lightboxKey);
+  }, [catalog.items, lightboxKey]);
 
-  const lightboxList = useMemo(() => {
-    if (!lightboxKey) return visiblePlanes;
-    return visiblePlanes.some((p) => p.key === lightboxKey) ? visiblePlanes : catalog.items;
-  }, [catalog.items, lightboxKey, visiblePlanes]);
+  const comparePlaneA = compareKeys[0] ? planeByKey.get(compareKeys[0]) || null : null;
+  const comparePlaneB = compareKeys[1] ? planeByKey.get(compareKeys[1]) || null : null;
 
   const handleCloseLightbox = useCallback(() => {
     setLightboxKey(null);
-    window.requestAnimationFrame(() => {
-      lastTriggerRef.current?.focus();
-    });
-  }, []);
-
-  const handleDownload = useCallback(
-    (plane) => {
-      downloadPlaneImage(plane, submissionId);
-    },
-    [submissionId],
-  );
-
-  const handleToggleCompareSelection = useCallback((plane) => {
-    setCompareKeys((prev) => {
-      if (prev.includes(plane.key)) {
-        return prev.filter((k) => k !== plane.key);
-      }
-      if (prev.length >= 2) {
-        return [prev[0], plane.key];
-      }
-      return [...prev, plane.key];
-    });
+    const trigger = lastTriggerRef.current;
+    if (trigger && typeof trigger.focus === 'function') {
+      requestAnimationFrame(() => trigger.focus());
+    }
   }, []);
 
   const handleTileSelect = useCallback(
     (plane, triggerEl) => {
       if (compareMode) {
-        handleToggleCompareSelection(plane);
+        setCompareKeys((prev) => {
+          if (prev.includes(plane.key)) {
+            return prev.filter((k) => k !== plane.key);
+          }
+          if (prev.length < 2) {
+            return [...prev, plane.key];
+          }
+          return [prev[0], plane.key];
+        });
         return;
       }
       lastTriggerRef.current = triggerEl || null;
       setLightboxKey(plane.key);
     },
-    [compareMode, handleToggleCompareSelection],
+    [compareMode],
   );
 
   const handleStartCompareFromLightbox = useCallback((plane) => {
-    setLightboxKey(null);
     setCompareMode(true);
     setCompareKeys((prev) => {
       if (prev.includes(plane.key)) return prev;
       if (prev.length === 0) return [plane.key];
       return [prev[0], plane.key];
     });
+    setLightboxKey(null);
   }, []);
 
-  const handleCompareZoomIn = () => setCompareZoom((z) => clampZoom(z * ZOOM_STEP));
-  const handleCompareZoomOut = () =>
+  const handleDownload = useCallback(
+    async (plane) => {
+      if (!plane?.available) {
+        setDownloadError({
+          plane,
+          message: `Cannot download ${plane?.title || 'plane'}: artifact is unavailable.`,
+        });
+        return;
+      }
+      setDownloadError(null);
+      setDownloadingKey(plane.key);
+      try {
+        await downloadPlaneImage(plane, submissionId);
+      } catch (err) {
+        setDownloadError({
+          plane,
+          message: err?.message || `Failed to download ${plane.title}.`,
+        });
+      } finally {
+        setDownloadingKey((current) => (current === plane.key ? null : current));
+      }
+    },
+    [submissionId],
+  );
+
+  const handleCompareReset = useCallback(() => {
+    setCompareZoom(1);
+    setComparePan({ x: 0, y: 0 });
+  }, []);
+
+  const handleCompareZoomIn = useCallback(() => {
+    setCompareZoom((z) => clampZoom(z * ZOOM_STEP));
+  }, []);
+
+  const handleCompareZoomOut = useCallback(() => {
     setCompareZoom((z) => {
       const next = clampZoom(z / ZOOM_STEP);
       if (next <= 1) setComparePan({ x: 0, y: 0 });
       return next;
     });
-  const handleCompareReset = () => {
-    setCompareZoom(1);
-    setComparePan({ x: 0, y: 0 });
-  };
+  }, []);
 
   const handleCompareWheel = useCallback((deltaY) => {
     if (deltaY < 0) {
@@ -697,26 +931,26 @@ export default function BitPlaneViewer({
     }
   }, []);
 
-  const handleComparePanStart = (e) => {
-    if (e.button !== 0 && e.pointerType === 'mouse') return;
-    compareDragRef.current = { x: e.clientX - comparePan.x, y: e.clientY - comparePan.y };
-    e.currentTarget.setPointerCapture(e.pointerId);
-  };
+  const handleComparePanStart = useCallback(
+    (e) => {
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      compareDragRef.current = { x: e.clientX - comparePan.x, y: e.clientY - comparePan.y };
+      e.currentTarget.setPointerCapture(e.pointerId);
+    },
+    [comparePan.x, comparePan.y],
+  );
 
-  const handleComparePanMove = (e) => {
+  const handleComparePanMove = useCallback((e) => {
     if (!compareDragRef.current) return;
     setComparePan({
       x: e.clientX - compareDragRef.current.x,
       y: e.clientY - compareDragRef.current.y,
     });
-  };
+  }, []);
 
-  const handleComparePanEnd = () => {
+  const handleComparePanEnd = useCallback(() => {
     compareDragRef.current = null;
-  };
-
-  const comparePlaneA = compareKeys[0] ? planeByKey.get(compareKeys[0]) || null : null;
-  const comparePlaneB = compareKeys[1] ? planeByKey.get(compareKeys[1]) || null : null;
+  }, []);
 
   const visibleChannelGroups = useMemo(
     () =>
@@ -781,15 +1015,76 @@ export default function BitPlaneViewer({
         </div>
       </div>
 
-      {/* Info Banner for Sample Preview Mode */}
+      {/* Explicit Demo Mode Banner */}
       {catalog.isSample && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-paper-high/70 px-4 py-2.5 text-xs text-ink-muted">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-gold/40 bg-paper-high/80 px-4 py-2.5 text-xs text-ink-muted">
           <span>
-            Showing built-in sample decomposition ({catalog.dimensions.width}×{catalog.dimensions.height}{' '}
-            {catalog.sourceMode}) — inspect <strong className="font-mono text-crimson">R0</strong> to
-            spot the hidden flag.
+            <strong className="font-semibold text-ink">Demo mode:</strong> showing built-in sample
+            decomposition ({catalog.dimensions.width}×{catalog.dimensions.height}{' '}
+            {catalog.sourceMode}) — not a real submission. Inspect{' '}
+            <strong className="font-mono text-crimson">R0</strong> to spot the sample flag.
           </span>
-          <span className="font-mono text-[11px] text-ink">32 bit planes + 5 remaps</span>
+          <div className="flex items-center gap-2">
+            <span className="font-mono text-[11px] text-ink">32 bit planes + 5 remaps</span>
+            {onExitDemo && (
+              <button
+                type="button"
+                onClick={onExitDemo}
+                className="btn btn-outline btn-sm h-7 px-2.5"
+              >
+                Exit demo
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Real Submission Metadata Summary */}
+      {!catalog.isSample && catalog.dimensions && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-paper-high/50 px-4 py-2 text-xs text-ink-muted">
+          <span>
+            Source image:{' '}
+            <strong className="font-mono text-ink">
+              {catalog.dimensions.width}×{catalog.dimensions.height}
+            </strong>
+            {catalog.sourceMode ? ` (${catalog.sourceMode})` : ''}
+          </span>
+          <span className="font-mono text-[11px] text-ink">
+            {catalog.availableCount} / {catalog.items.length} artifacts available
+          </span>
+        </div>
+      )}
+
+      {/* Visible Download Error Banner */}
+      {downloadError && lightboxIndex < 0 && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-crimson/40 bg-crimson/10 px-4 py-3 text-xs text-ink"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-crimson" aria-hidden="true" />
+            <span>{downloadError.message}</span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            {downloadError.plane?.available && (
+              <button
+                type="button"
+                onClick={() => handleDownload(downloadError.plane)}
+                className="btn btn-outline btn-sm h-7 px-2.5"
+              >
+                <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                Retry
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setDownloadError(null)}
+              aria-label="Dismiss download error"
+              className="btn btn-ghost btn-sm h-7 px-2"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -866,11 +1161,13 @@ export default function BitPlaneViewer({
 
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
             <CompareViewport
+              key={`slot-a-${comparePlaneA?.key || 'empty'}-${comparePlaneA?.fullSrc || ''}`}
               slot="A"
               plane={comparePlaneA}
               zoom={compareZoom}
               pan={comparePan}
               pixelated={pixelated}
+              isDownloading={Boolean(comparePlaneA && downloadingKey === comparePlaneA.key)}
               onPanStart={handleComparePanStart}
               onPanMove={handleComparePanMove}
               onPanEnd={handleComparePanEnd}
@@ -887,11 +1184,13 @@ export default function BitPlaneViewer({
               onRemove={(key) => setCompareKeys((prev) => prev.filter((k) => k !== key))}
             />
             <CompareViewport
+              key={`slot-b-${comparePlaneB?.key || 'empty'}-${comparePlaneB?.fullSrc || ''}`}
               slot="B"
               plane={comparePlaneB}
               zoom={compareZoom}
               pan={comparePan}
               pixelated={pixelated}
+              isDownloading={Boolean(comparePlaneB && downloadingKey === comparePlaneB.key)}
               onPanStart={handleComparePanStart}
               onPanMove={handleComparePanMove}
               onPanEnd={handleComparePanEnd}
@@ -933,11 +1232,12 @@ export default function BitPlaneViewer({
               const compareSlot = slotIdx === 0 ? 'A' : slotIdx === 1 ? 'B' : null;
               return (
                 <PlaneTile
-                  key={plane.key}
+                  key={`${plane.key}-${plane.previewSrc || plane.fullSrc || (plane.isSample ? 'demo' : 'missing')}`}
                   plane={plane}
                   compareSlot={compareSlot}
                   compareMode={compareMode}
                   pixelated={pixelated}
+                  isDownloading={downloadingKey === plane.key}
                   onSelect={handleTileSelect}
                   onDownload={handleDownload}
                 />
@@ -949,18 +1249,15 @@ export default function BitPlaneViewer({
 
       {/* Colour Remaps & Combined RGB LSB */}
       {showRemaps && (
-        <section aria-labelledby="channel-heading-remaps" className="space-y-3">
+        <section aria-labelledby="channel-heading-remap" className="space-y-3">
           <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-line pb-2">
             <div className="flex items-center gap-2">
-              <span
-                className="h-2.5 w-2.5 rounded-full bg-gradient-to-tr from-crimson via-gold to-green"
-                aria-hidden="true"
-              />
-              <h2 id="channel-heading-remaps" className="font-sans text-base font-semibold text-ink">
-                Colour Remaps &amp; Combined LSB
+              <span className="h-2.5 w-2.5 rounded-full bg-crimson" aria-hidden="true" />
+              <h2 id="channel-heading-remap" className="font-sans text-base font-semibold text-ink">
+                Combined LSB &amp; Colour Remaps
               </h2>
             </div>
-            <span className="font-mono text-xs text-ink-muted">RGB LSB + 4 palette remaps</span>
+            <span className="font-mono text-xs text-ink-muted">5 views</span>
           </div>
 
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
@@ -969,11 +1266,12 @@ export default function BitPlaneViewer({
               const compareSlot = slotIdx === 0 ? 'A' : slotIdx === 1 ? 'B' : null;
               return (
                 <PlaneTile
-                  key={plane.key}
+                  key={`${plane.key}-${plane.previewSrc || plane.fullSrc || (plane.isSample ? 'demo' : 'missing')}`}
                   plane={plane}
                   compareSlot={compareSlot}
                   compareMode={compareMode}
                   pixelated={pixelated}
+                  isDownloading={downloadingKey === plane.key}
                   onSelect={handleTileSelect}
                   onDownload={handleDownload}
                 />
@@ -986,14 +1284,14 @@ export default function BitPlaneViewer({
       {/* Lightbox Modal */}
       {lightboxIndex >= 0 && (
         <LightboxModal
-          planes={lightboxList}
+          planes={catalog.items}
           activeIndex={lightboxIndex}
           pixelated={pixelated}
+          downloadingKey={downloadingKey}
+          downloadError={downloadError}
+          onDismissDownloadError={() => setDownloadError(null)}
           onTogglePixelated={() => setPixelated((p) => !p)}
-          onNavigate={(nextIndex) => {
-            const nextPlane = lightboxList[nextIndex];
-            if (nextPlane) setLightboxKey(nextPlane.key);
-          }}
+          onNavigate={(idx) => setLightboxKey(catalog.items[idx]?.key || null)}
           onClose={handleCloseLightbox}
           onDownload={handleDownload}
           onStartCompare={handleStartCompareFromLightbox}

@@ -1,6 +1,6 @@
 /**
  * Bit-plane catalogue, backend result normalization, download helper,
- * and lazy client-side sample plane renderer for BitPlaneViewer.
+ * and opt-in client-side sample plane renderer for BitPlaneViewer.
  */
 
 export const CHANNEL_GROUPS = [
@@ -76,18 +76,28 @@ export const REMAP_SPECS = [
 
 function resolveAssetUrl(rawPath, fileBaseUrl) {
   if (!rawPath || typeof rawPath !== 'string') return null;
+  const trimmed = rawPath.trim();
+  if (!trimmed) return null;
   if (
-    rawPath.startsWith('http://') ||
-    rawPath.startsWith('https://') ||
-    rawPath.startsWith('data:') ||
-    rawPath.startsWith('blob:') ||
-    rawPath.startsWith('/')
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('data:') ||
+    trimmed.startsWith('blob:') ||
+    trimmed.startsWith('/')
   ) {
-    return rawPath;
+    return trimmed;
   }
   const base = (fileBaseUrl || '').replace(/\/+$/, '');
-  const cleanPath = rawPath.replace(/^\/+/, '');
+  const cleanPath = trimmed.replace(/^\/+/, '');
   return base ? `${base}/${cleanPath}` : `/${cleanPath}`;
+}
+
+export function appendRetryParam(url, retryCount) {
+  if (!url || !retryCount || url.startsWith('data:') || url.startsWith('blob:')) {
+    return url;
+  }
+  const separator = url.includes('?') ? '&' : '?';
+  return `${url}${separator}retry=${retryCount}`;
 }
 
 function extractViewsMap(toolResult, explicitViews) {
@@ -103,12 +113,23 @@ function extractViewsMap(toolResult, explicitViews) {
   }
   if (Array.isArray(toolResult?.files) && toolResult.files.length > 0) {
     const inferred = {};
+    const previews = {};
     for (const filePath of toolResult.files) {
       if (typeof filePath !== 'string' || !filePath.endsWith('.png')) continue;
-      if (filePath.includes('/previews/') || filePath.endsWith('contact_sheet.png')) continue;
+      if (filePath.endsWith('contact_sheet.png')) continue;
       const baseName = filePath.split('/').pop()?.replace(/\.png$/i, '');
-      if (baseName) {
-        inferred[baseName] = { full: filePath, preview: filePath };
+      if (!baseName) continue;
+      if (filePath.includes('/previews/')) {
+        previews[baseName] = filePath;
+      } else {
+        inferred[baseName] = { full: filePath, preview: previews[baseName] || filePath };
+      }
+    }
+    for (const [key, previewPath] of Object.entries(previews)) {
+      if (inferred[key]) {
+        inferred[key].preview = previewPath;
+      } else {
+        inferred[key] = { full: null, preview: previewPath };
       }
     }
     if (Object.keys(inferred).length > 0) return inferred;
@@ -118,17 +139,23 @@ function extractViewsMap(toolResult, explicitViews) {
 
 /**
  * Build the canonical ordered list of 32 channel bit planes + 5 colour remap/LSB views.
- * If backend view paths are present, resolves preview and full URLs; otherwise marks
- * each plane as synthetic so tiles can render lazily on demand.
+ * Generated sample images are strictly reserved for explicit demoMode === true; real
+ * submissions never silently substitute sample planes for missing artifacts.
  */
-export function buildPlaneCatalog({ toolResult, views, submissionId, fileBaseUrl } = {}) {
-  const viewsMap = extractViewsMap(toolResult, views);
-  const meta = toolResult?.output?.meta || toolResult?.output || {};
+export function buildPlaneCatalog({
+  toolResult,
+  views,
+  submissionId,
+  fileBaseUrl,
+  demoMode = false,
+} = {}) {
+  const isSample = Boolean(demoMode);
+  const viewsMap = isSample ? null : extractViewsMap(toolResult, views);
+  const meta = isSample ? {} : toolResult?.output?.meta || toolResult?.output || {};
   const onesRatioMap = meta.plane_ones_ratio || {};
   const entropyMap = meta.plane_entropy_bits || {};
   const baseUrl =
     fileBaseUrl || (submissionId ? `/api/submissions/${encodeURIComponent(submissionId)}/files` : '');
-  const hasRealViews = Boolean(viewsMap && Object.keys(viewsMap).length > 0);
 
   const items = [];
 
@@ -138,6 +165,8 @@ export function buildPlaneCatalog({ toolResult, views, submissionId, fileBaseUrl
       const entry = viewsMap?.[key];
       const fullRaw = typeof entry === 'string' ? entry : entry?.full;
       const previewRaw = typeof entry === 'string' ? entry : entry?.preview || entry?.full;
+      const previewSrc = isSample ? null : resolveAssetUrl(previewRaw, baseUrl);
+      const fullSrc = isSample ? null : resolveAssetUrl(fullRaw, baseUrl);
       const bitTag = bit === 7 ? 'MSB' : bit === 0 ? 'LSB' : null;
 
       items.push({
@@ -149,13 +178,15 @@ export function buildPlaneCatalog({ toolResult, views, submissionId, fileBaseUrl
         bitTag,
         label: `${ch.short}${bit}`,
         title: `${ch.name} · Bit ${bit}${bitTag ? ` (${bitTag})` : ''}`,
-        subtitle: bit === 7 ? 'Most significant bit' : bit === 0 ? 'Least significant bit' : `Bit plane ${bit}`,
+        subtitle:
+          bit === 7 ? 'Most significant bit' : bit === 0 ? 'Least significant bit' : `Bit plane ${bit}`,
         filename: `${key}.png`,
-        previewSrc: hasRealViews ? resolveAssetUrl(previewRaw, baseUrl) : null,
-        fullSrc: hasRealViews ? resolveAssetUrl(fullRaw, baseUrl) : null,
+        previewSrc,
+        fullSrc,
+        available: isSample || Boolean(previewSrc || fullSrc),
         onesRatio: typeof onesRatioMap[key] === 'number' ? onesRatioMap[key] : null,
         entropyBits: typeof entropyMap[key] === 'number' ? entropyMap[key] : null,
-        isSample: !hasRealViews,
+        isSample,
       });
     }
   }
@@ -164,6 +195,8 @@ export function buildPlaneCatalog({ toolResult, views, submissionId, fileBaseUrl
     const entry = viewsMap?.[spec.key];
     const fullRaw = typeof entry === 'string' ? entry : entry?.full;
     const previewRaw = typeof entry === 'string' ? entry : entry?.preview || entry?.full;
+    const previewSrc = isSample ? null : resolveAssetUrl(previewRaw, baseUrl);
+    const fullSrc = isSample ? null : resolveAssetUrl(fullRaw, baseUrl);
 
     items.push({
       key: spec.key,
@@ -176,25 +209,32 @@ export function buildPlaneCatalog({ toolResult, views, submissionId, fileBaseUrl
       title: spec.title,
       subtitle: spec.subtitle,
       filename: spec.filename,
-      previewSrc: hasRealViews ? resolveAssetUrl(previewRaw, baseUrl) : null,
-      fullSrc: hasRealViews ? resolveAssetUrl(fullRaw, baseUrl) : null,
+      previewSrc,
+      fullSrc,
+      available: isSample || Boolean(previewSrc || fullSrc),
       onesRatio: null,
       entropyBits: null,
-      isSample: !hasRealViews,
+      isSample,
     });
   }
 
+  const availableCount = items.filter((item) => item.available).length;
+
   return {
     items,
-    isSample: !hasRealViews,
-    dimensions:
-      meta.width && meta.height ? { width: meta.width, height: meta.height } : { width: 224, height: 160 },
-    sourceMode: meta.source_mode || 'RGBA',
+    isSample,
+    availableCount,
+    dimensions: isSample
+      ? { width: 224, height: 160 }
+      : meta.width && meta.height
+        ? { width: meta.width, height: meta.height }
+        : null,
+    sourceMode: isSample ? 'RGBA' : meta.source_mode || null,
   };
 }
 
 // ---------------------------------------------------------------------------
-// Lazy client-side sample bit-plane generator (used when backend data is absent)
+// Lazy client-side sample bit-plane generator (opt-in demo mode only)
 // ---------------------------------------------------------------------------
 
 const SAMPLE_W = 224;
@@ -236,20 +276,17 @@ function buildSampleRgba() {
       let b = Math.round(70 + (1 - nx) * 140 + Math.sin((x + y) * 0.06) * 24);
       let a = dist < 64 ? 255 : 254;
 
-      // Subtle concentric emblem in the centre
       if (Math.abs(dist - 46) < 4) {
         r = 196;
         g = 36;
         b = 62;
       }
 
-      // Add low-bit sensor noise to lower planes
       const noise = nextRand();
       r = Math.max(0, Math.min(255, (r & 0xfc) | (noise & 0x03)));
       g = Math.max(0, Math.min(255, (g & 0xfc) | ((noise >>> 2) & 0x03)));
       b = Math.max(0, Math.min(255, (b & 0xfc) | ((noise >>> 4) & 0x03)));
 
-      // Clear R0 for clean stego payload demonstration
       r &= 0xfe;
 
       data[idx] = r;
@@ -259,7 +296,6 @@ function buildSampleRgba() {
     }
   }
 
-  // Embed hidden text "TARTARUS{R0}" into Red Bit 0 (LSB)
   const secret = 'TARTARUS{R0}';
   const scale = 3;
   const charW = 6 * scale;
@@ -314,7 +350,7 @@ function buildRemapLut(seedOffset) {
 
 /**
  * Lazily generate a crisp PNG data URL for a single sample plane or colour remap.
- * Cached per key so each plane is only rendered once when visible.
+ * Only used when the user explicitly selects demo mode.
  */
 export function renderSamplePlaneDataUrl(key) {
   if (sampleDataUrlCache.has(key)) {
@@ -372,11 +408,22 @@ export function renderSamplePlaneDataUrl(key) {
 }
 
 /**
- * Download an individual bit plane or colour remap PNG cleanly.
+ * Download an individual bit plane or colour remap PNG.
+ * Never falls back to generated samples for real submissions and never opens
+ * a failed URL directly; throws a descriptive Error so the UI can display it.
  */
 export async function downloadPlaneImage(plane, submissionId) {
-  const src = plane.fullSrc || plane.previewSrc || renderSamplePlaneDataUrl(plane.key);
-  if (!src) return;
+  if (!plane) {
+    throw new Error('No bit plane selected for download.');
+  }
+
+  const src = plane.isSample
+    ? renderSamplePlaneDataUrl(plane.key)
+    : plane.fullSrc || plane.previewSrc || '';
+
+  if (!src) {
+    throw new Error(`Artifact is unavailable for ${plane.title}.`);
+  }
 
   const prefix = submissionId ? `${submissionId.replace(/[^a-zA-Z0-9_-]/g, '')}-` : 'tartarus-';
   const downloadName = `${prefix}${plane.filename}`;
@@ -396,14 +443,28 @@ export async function downloadPlaneImage(plane, submissionId) {
     return;
   }
 
+  let response;
   try {
-    const response = await fetch(src);
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const blob = await response.blob();
-    const objectUrl = URL.createObjectURL(blob);
-    triggerAnchor(objectUrl);
-    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 4000);
-  } catch {
-    triggerAnchor(src);
+    response = await fetch(src);
+  } catch (err) {
+    throw new Error(`Network error while downloading ${plane.title}: ${err?.message || 'request failed'}`);
   }
+
+  if (!response.ok) {
+    throw new Error(`Download failed for ${plane.title} (HTTP ${response.status}).`);
+  }
+
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  if (contentType && !contentType.startsWith('image/') && !contentType.includes('octet-stream')) {
+    throw new Error(`Unexpected response type (${contentType}) while downloading ${plane.title}.`);
+  }
+
+  const blob = await response.blob();
+  if (!blob || blob.size === 0) {
+    throw new Error(`Downloaded artifact for ${plane.title} was empty.`);
+  }
+
+  const objectUrl = URL.createObjectURL(blob);
+  triggerAnchor(objectUrl);
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 4000);
 }

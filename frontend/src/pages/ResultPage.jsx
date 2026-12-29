@@ -1,6 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
-import { ArrowLeft, Layers, LayoutList } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Clock,
+  FlaskConical,
+  Layers,
+  LayoutList,
+  Loader2,
+  RefreshCw,
+} from 'lucide-react';
 import BitPlaneViewer from '../components/BitPlaneViewer';
 import { usePageTitle } from '../hooks/usePageTitle';
 import { ROUTES } from '../lib/routes';
@@ -10,6 +19,9 @@ const RESULT_TABS = [
   { id: 'bit-planes', label: 'Bit planes', icon: Layers },
 ];
 
+const TERMINAL_STATUSES = new Set(['done', 'completed', 'failed', 'expired']);
+const POLL_INTERVAL_MS = 2000;
+
 export default function ResultPage() {
   const { id } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -17,38 +29,89 @@ export default function ResultPage() {
 
   const tabParam = searchParams.get('tab');
   const activeTab = RESULT_TABS.some((t) => t.id === tabParam) ? tabParam : 'bit-planes';
+  const demoMode = searchParams.get('demo') === '1';
 
   const [submission, setSubmission] = useState(null);
   const [fetchState, setFetchState] = useState('loading');
+  const [errorDetail, setErrorDetail] = useState('');
+  const [reloadNonce, setReloadNonce] = useState(0);
   const tabRefs = useRef([]);
 
   useEffect(() => {
-    if (!id) return undefined;
-    const controller = new AbortController();
+    if (!id || demoMode) return undefined;
 
-    async function loadSubmission() {
+    let cancelled = false;
+    let pollTimer = null;
+    let activeController = null;
+
+    const schedulePoll = () => {
+      if (cancelled) return;
+      pollTimer = window.setTimeout(() => {
+        if (!cancelled) {
+          fetchSubmission(true);
+        }
+      }, POLL_INTERVAL_MS);
+    };
+
+    async function fetchSubmission(isPoll = false) {
+      if (!isPoll) {
+        setFetchState('loading');
+        setErrorDetail('');
+      }
+
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+
       try {
         const res = await fetch(`/api/submissions/${encodeURIComponent(id)}`, {
           signal: controller.signal,
         });
+        if (cancelled) return;
+
         if (!res.ok) {
+          let detail = `Server returned HTTP ${res.status}.`;
+          try {
+            const payload = await res.json();
+            if (payload?.detail && typeof payload.detail === 'string') {
+              detail = payload.detail;
+            }
+          } catch {
+            // Keep default HTTP error message when response is not JSON.
+          }
           setSubmission(null);
-          setFetchState('preview');
+          setErrorDetail(detail);
+          setFetchState(res.status === 404 ? 'not_found' : 'error');
           return;
         }
+
         const data = await res.json();
+        if (cancelled) return;
+
         setSubmission(data);
+        setErrorDetail('');
         setFetchState('loaded');
+
+        if (!TERMINAL_STATUSES.has(data?.status)) {
+          schedulePoll();
+        }
       } catch (err) {
-        if (err?.name === 'AbortError') return;
-        setSubmission(null);
-        setFetchState('preview');
+        if (cancelled || err?.name === 'AbortError') return;
+        setErrorDetail(err?.message || 'Unable to reach the analysis API.');
+        setFetchState('error');
       }
     }
 
-    loadSubmission();
-    return () => controller.abort();
-  }, [id]);
+    fetchSubmission(false);
+
+    return () => {
+      cancelled = true;
+      if (pollTimer !== null) {
+        window.clearTimeout(pollTimer);
+      }
+      activeController?.abort();
+    };
+  }, [id, demoMode, reloadNonce]);
 
   const bitPlanesResult = useMemo(() => {
     const results = submission?.results;
@@ -62,6 +125,20 @@ export default function ResultPage() {
     setSearchParams(next, { replace: true });
   };
 
+  const handleSetDemoMode = (enabled) => {
+    const next = new URLSearchParams(searchParams);
+    if (enabled) {
+      next.set('demo', '1');
+    } else {
+      next.delete('demo');
+    }
+    setSearchParams(next, { replace: true });
+  };
+
+  const handleRetryFetch = () => {
+    setReloadNonce((n) => n + 1);
+  };
+
   const handleTabKeyDown = (e, index) => {
     if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
     e.preventDefault();
@@ -71,12 +148,184 @@ export default function ResultPage() {
     tabRefs.current[nextIndex]?.focus();
   };
 
-  const statusLabel =
-    fetchState === 'loaded' && submission?.status
+  const isPending =
+    !demoMode &&
+    fetchState === 'loaded' &&
+    (submission?.status === 'queued' || submission?.status === 'running');
+
+  const statusLabel = demoMode
+    ? 'demo'
+    : fetchState === 'loaded' && submission?.status
       ? submission.status
       : fetchState === 'loading'
         ? 'loading'
-        : 'preview';
+        : fetchState === 'not_found'
+          ? 'not found'
+          : 'error';
+
+  const renderBitPlanesContent = () => {
+    if (demoMode) {
+      return (
+        <BitPlaneViewer
+          submissionId={id}
+          demoMode
+          onExitDemo={() => handleSetDemoMode(false)}
+        />
+      );
+    }
+
+    if (fetchState === 'loading') {
+      return (
+        <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-line bg-paper-raised p-10 text-center">
+          <Loader2 className="h-6 w-6 animate-spin text-crimson" aria-hidden="true" />
+          <div className="space-y-1">
+            <p className="text-sm font-semibold text-ink">Loading submission results…</p>
+            <p className="text-xs text-ink-muted">
+              Fetching bit-plane analyzer outputs for <span className="font-mono">{id}</span>.
+            </p>
+          </div>
+        </div>
+      );
+    }
+
+    if (fetchState === 'not_found' || fetchState === 'error') {
+      return (
+        <div
+          role="alert"
+          className="space-y-4 rounded-2xl border border-crimson/40 bg-paper-raised p-6"
+        >
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-crimson" aria-hidden="true" />
+            <div className="space-y-1">
+              <h2 className="font-sans text-base font-semibold text-ink">
+                {fetchState === 'not_found'
+                  ? 'Submission not found'
+                  : 'Could not load submission results'}
+              </h2>
+              <p className="text-sm text-ink-muted">
+                {errorDetail || 'The backend API could not return results for this submission.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="button" onClick={handleRetryFetch} className="btn btn-primary btn-sm">
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              Retry
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSetDemoMode(true)}
+              className="btn btn-outline btn-sm"
+            >
+              <FlaskConical className="h-3.5 w-3.5" aria-hidden="true" />
+              Open Demo Mode
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    if (submission?.status === 'expired') {
+      return (
+        <div className="space-y-3 rounded-2xl border border-line bg-paper-raised p-6">
+          <div className="flex items-center gap-2 text-ink">
+            <Clock className="h-5 w-5 text-gold" aria-hidden="true" />
+            <h2 className="font-sans text-base font-semibold">Submission expired</h2>
+          </div>
+          <p className="text-sm text-ink-muted">
+            Artifacts for <span className="font-mono text-ink">{id}</span> are no longer available
+            because this submission has expired. Upload the image again to re-run bit-plane
+            decomposition.
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Link to={ROUTES.UPLOAD} className="btn btn-primary btn-sm">
+              Upload new image
+            </Link>
+            <button
+              type="button"
+              onClick={() => handleSetDemoMode(true)}
+              className="btn btn-outline btn-sm"
+            >
+              <FlaskConical className="h-3.5 w-3.5" aria-hidden="true" />
+              Open Demo Mode
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    if (submission?.status === 'failed' && !bitPlanesResult) {
+      return (
+        <div
+          role="alert"
+          className="space-y-3 rounded-2xl border border-crimson/40 bg-paper-raised p-6"
+        >
+          <div className="flex items-center gap-2 text-ink">
+            <AlertTriangle className="h-5 w-5 text-crimson" aria-hidden="true" />
+            <h2 className="font-sans text-base font-semibold">Analysis failed</h2>
+          </div>
+          <p className="text-sm text-ink-muted">
+            This submission failed before bit-plane outputs were generated. Try uploading the file
+            again.
+          </p>
+          <Link to={ROUTES.UPLOAD} className="btn btn-primary btn-sm">
+            Upload again
+          </Link>
+        </div>
+      );
+    }
+
+    if (isPending && !bitPlanesResult) {
+      return (
+        <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-line bg-paper-raised p-10 text-center">
+          <Loader2 className="h-6 w-6 animate-spin text-crimson" aria-hidden="true" />
+          <div className="space-y-1">
+            <p className="text-sm font-semibold text-ink">
+              {submission?.status === 'queued'
+                ? 'Submission queued for analysis…'
+                : 'Generating bit planes and colour remaps…'}
+            </p>
+            <p className="text-xs text-ink-muted">
+              Polling automatically every {POLL_INTERVAL_MS / 1000}s ({submission?.completed_tools ?? 0}/
+              {submission?.total_tools ?? 0} tools finished · {submission?.progress ?? 0}%).
+            </p>
+          </div>
+        </div>
+      );
+    }
+
+    if (!bitPlanesResult) {
+      return (
+        <div className="space-y-3 rounded-2xl border border-line bg-paper-raised p-6">
+          <h2 className="font-sans text-base font-semibold text-ink">No bit-plane output</h2>
+          <p className="text-sm text-ink-muted">
+            Analysis completed without a <code className="font-mono text-ink">bitplanes</code>{' '}
+            result for this submission.
+          </p>
+        </div>
+      );
+    }
+
+    if (bitPlanesResult.status !== 'ok') {
+      return (
+        <div
+          role="alert"
+          className="space-y-2 rounded-2xl border border-crimson/40 bg-paper-raised p-6"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-5 w-5 text-crimson" aria-hidden="true" />
+            <h2 className="font-sans text-base font-semibold text-ink">
+              Bit-plane analyzer {bitPlanesResult.status}
+            </h2>
+          </div>
+          <p className="text-sm text-ink-muted">{bitPlanesResult.summary}</p>
+        </div>
+      );
+    }
+
+    return <BitPlaneViewer toolResult={bitPlanesResult} submissionId={id} />;
+  };
 
   return (
     <section className="space-y-6">
@@ -87,7 +336,8 @@ export default function ResultPage() {
             <span className="inline-block rounded-full bg-paper-high px-3 py-1 text-xs font-semibold uppercase tracking-wide text-ink">
               Analysis Result
             </span>
-            <span className="inline-block rounded-full border border-line bg-paper-raised px-2.5 py-0.5 font-mono text-xs text-ink-muted">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-paper-raised px-2.5 py-0.5 font-mono text-xs text-ink-muted">
+              {isPending && <Loader2 className="h-3 w-3 animate-spin text-crimson" aria-hidden="true" />}
               {statusLabel}
             </span>
           </div>
@@ -99,11 +349,50 @@ export default function ResultPage() {
           </h1>
         </div>
 
-        <Link to={ROUTES.UPLOAD} className="btn btn-outline btn-sm self-start sm:self-auto">
-          <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-          New upload
-        </Link>
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          {!demoMode && (
+            <button
+              type="button"
+              onClick={() => handleSetDemoMode(true)}
+              className="btn btn-ghost btn-sm"
+            >
+              <FlaskConical className="h-3.5 w-3.5" aria-hidden="true" />
+              Demo mode
+            </button>
+          )}
+          <Link to={ROUTES.UPLOAD} className="btn btn-outline btn-sm">
+            <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+            New upload
+          </Link>
+        </div>
       </div>
+
+      {/* Live Progress Banner while Queued or Running */}
+      {isPending && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="space-y-2 rounded-xl border border-line bg-paper-raised p-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-ink">
+              {submission?.status === 'queued'
+                ? 'Queued — waiting for worker…'
+                : 'Analysis in progress — updating automatically'}
+            </span>
+            <span className="font-mono text-ink-muted">
+              {submission?.completed_tools ?? 0}/{submission?.total_tools ?? 0} tools ·{' '}
+              {submission?.progress ?? 0}%
+            </span>
+          </div>
+          <div className="h-2 w-full overflow-hidden rounded-full bg-paper-high">
+            <div
+              className="h-full rounded-full bg-crimson transition-all duration-300"
+              style={{ width: `${Math.max(4, submission?.progress ?? 0)}%` }}
+            />
+          </div>
+        </div>
+      )}
 
       {/* Tabs */}
       <div
@@ -170,17 +459,11 @@ export default function ResultPage() {
             <div className="rounded-2xl border border-line bg-paper-raised p-6">
               <h2 className="font-sans text-lg font-semibold text-ink">Analysis summary</h2>
               <p className="mt-2 max-w-2xl text-sm text-ink-muted">
-                Steganalysis tool cards, hex inspection, and extracted downloads for analysis ID{' '}
-                <span className="font-mono font-medium text-ink">{id}</span> will appear here once
-                the backend worker finishes. Switch to the{' '}
-                <button
-                  type="button"
-                  onClick={() => handleSelectTab('bit-planes')}
-                  className="cursor-pointer font-semibold text-crimson underline underline-offset-2"
-                >
-                  Bit planes
-                </button>{' '}
-                tab to browse all 32 bit planes and colour remaps.
+                {isPending
+                  ? `Analysis for ${id} is currently ${submission?.status}. Results will appear here automatically as each analyzer finishes.`
+                  : fetchState === 'error' || fetchState === 'not_found'
+                    ? errorDetail || `Could not load analysis summary for ${id}.`
+                    : `No tool results are available yet for ${id}.`}
               </p>
             </div>
           )}
@@ -194,7 +477,7 @@ export default function ResultPage() {
           role="tabpanel"
           aria-labelledby="result-tab-bit-planes"
         >
-          <BitPlaneViewer toolResult={bitPlanesResult} submissionId={id} />
+          {renderBitPlanesContent()}
         </div>
       )}
     </section>

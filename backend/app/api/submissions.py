@@ -1,14 +1,18 @@
-"""Submission status and incremental tool-result polling API."""
+"""Submission status, incremental tool-result polling, and artifact download API."""
 
 from __future__ import annotations
 
+import mimetypes
 from datetime import UTC, datetime
+from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from app.api.deps import get_submission_repository, get_tool_result_repository
+from app.config import settings
 from app.db.repository import SubmissionRepository, ToolResultRepository
 from app.models import ToolResult
 
@@ -28,6 +32,52 @@ class SubmissionStatusResponse(BaseModel):
     results: list[ToolResult]
 
 
+def _is_expired(status: str, expires_at: datetime) -> bool:
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=UTC)
+    return status == "expired" or expires_at <= datetime.now(UTC)
+
+
+def _normalize_relative_artifact_path(raw_path: str) -> str:
+    """Validate and normalize a relative POSIX artifact path."""
+    cleaned = raw_path.strip()
+    if not cleaned or "\x00" in cleaned or "\\" in cleaned or cleaned.startswith("/"):
+        raise HTTPException(status_code=400, detail="Invalid artifact path")
+
+    pure = PurePosixPath(cleaned)
+    if pure.is_absolute() or not pure.parts or any(part in {"", ".", ".."} for part in pure.parts):
+        raise HTTPException(status_code=400, detail="Invalid artifact path")
+
+    return pure.as_posix()
+
+
+def _resolve_results_root() -> Path:
+    if settings.results_dir:
+        return Path(settings.results_dir)
+    return Path(settings.upload_dir) / "results"
+
+
+def _collect_allowed_artifacts(results: list[ToolResult]) -> set[str]:
+    """Return the set of normalized relative artifact paths declared by tool results."""
+    allowed: set[str] = set()
+    for result in results:
+        for file_path in result.files:
+            if isinstance(file_path, str) and file_path.strip():
+                allowed.add(PurePosixPath(file_path.strip()).as_posix())
+        meta = result.output.get("meta") if isinstance(result.output, dict) else None
+        views = meta.get("views") if isinstance(meta, dict) else None
+        if isinstance(views, dict):
+            for entry in views.values():
+                if isinstance(entry, str) and entry.strip():
+                    allowed.add(PurePosixPath(entry.strip()).as_posix())
+                elif isinstance(entry, dict):
+                    for key in ("full", "preview"):
+                        val = entry.get(key)
+                        if isinstance(val, str) and val.strip():
+                            allowed.add(PurePosixPath(val.strip()).as_posix())
+    return allowed
+
+
 @router.get("/submissions/{submission_id}", response_model=SubmissionStatusResponse)
 async def get_submission_status(
     submission_id: str,
@@ -39,10 +89,7 @@ async def get_submission_status(
     if submission is None:
         raise HTTPException(status_code=404, detail="Submission not found")
 
-    expires_at = submission.expires_at
-    if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=UTC)
-    if submission.status == "expired" or expires_at <= datetime.now(UTC):
+    if _is_expired(submission.status, submission.expires_at):
         return SubmissionStatusResponse(
             submission_id=submission.id,
             status="expired",
@@ -77,4 +124,40 @@ async def get_submission_status(
         completed_tools=finished_tools,
         total_tools=total_tools,
         results=results,
+    )
+
+
+@router.get("/submissions/{submission_id}/files/{file_path:path}")
+async def get_submission_artifact(
+    submission_id: str,
+    file_path: str,
+    submissions: Annotated[SubmissionRepository, Depends(get_submission_repository)],
+    tools: Annotated[ToolResultRepository, Depends(get_tool_result_repository)],
+) -> FileResponse:
+    """Serve a validated analyzer output artifact for a submission."""
+    normalized_path = _normalize_relative_artifact_path(file_path)
+
+    submission = await submissions.get(submission_id)
+    if submission is None:
+        raise HTTPException(status_code=404, detail="Submission not found")
+
+    if _is_expired(submission.status, submission.expires_at):
+        raise HTTPException(status_code=410, detail="Submission has expired")
+
+    results = await tools.list_for_submission(submission_id)
+    allowed_paths = _collect_allowed_artifacts(results)
+    if normalized_path not in allowed_paths:
+        raise HTTPException(status_code=404, detail="Artifact not found")
+
+    submission_dir = (_resolve_results_root() / submission.id).resolve()
+    artifact = (submission_dir / normalized_path).resolve()
+    if not artifact.is_relative_to(submission_dir) or not artifact.is_file():
+        raise HTTPException(status_code=404, detail="Artifact file missing")
+
+    media_type = mimetypes.guess_type(artifact.name)[0] or "application/octet-stream"
+    return FileResponse(
+        path=artifact,
+        media_type=media_type,
+        filename=artifact.name,
+        headers={"Cache-Control": "private, max-age=300"},
     )
