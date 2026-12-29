@@ -151,3 +151,22 @@ def test_rejects_path_traversal_and_undeclared_files(artifact_client):
     (sub_result_dir / "bitplanes" / "a_bit_0.png").unlink()
     missing_on_disk = client.get(f"/api/submissions/{sub_id}/files/bitplanes/a_bit_0.png")
     assert missing_on_disk.status_code == 404
+
+
+def test_artifact_response_disallows_stale_cache_after_expiry(artifact_client):
+    client, sub_id, expired_id, _ = artifact_client
+
+    res = client.get(f"/api/submissions/{sub_id}/files/bitplanes/r_bit_0.png")
+    assert res.status_code == 200
+    cache_control = res.headers.get("cache-control", "").lower()
+    assert "no-cache" in cache_control
+    assert "must-revalidate" in cache_control
+    assert "max-age=300" not in cache_control
+
+    etag = res.headers.get("etag")
+    headers = {"If-None-Match": etag} if etag else {}
+    expired = client.get(
+        f"/api/submissions/{expired_id}/files/bitplanes/r_bit_0.png",
+        headers=headers,
+    )
+    assert expired.status_code == 410

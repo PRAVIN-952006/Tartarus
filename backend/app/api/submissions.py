@@ -159,5 +159,5 @@ async def get_submission_artifact(
         path=artifact,
         media_type=media_type,
         filename=artifact.name,
-        headers={"Cache-Control": "private, max-age=300"},
+        headers={"Cache-Control": "private, no-cache, must-revalidate", "Pragma": "no-cache"},
     )

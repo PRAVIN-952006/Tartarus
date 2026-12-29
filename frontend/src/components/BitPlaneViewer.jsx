@@ -38,8 +38,22 @@ const FILTER_OPTIONS = [
   { id: 'remap', label: 'Remaps (5)' },
 ];
 
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 function clampZoom(value) {
   return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(value * 100) / 100));
+}
+
+function getPointerDistance(p1, p2) {
+  return Math.hypot(p2.x - p1.x, p2.y - p1.y);
+}
+
+function getVisibleFocusableElements(container) {
+  if (!container) return [];
+  return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter(
+    (el) => el.getClientRects().length > 0 && window.getComputedStyle(el).visibility !== 'hidden',
+  );
 }
 
 function getPlaneSrc(plane, preferFull = false, retryCount = 0) {
@@ -68,23 +82,25 @@ function PlaneTile({
   const [retryCount, setRetryCount] = useState(0);
 
   useEffect(() => {
-    if (inView) return undefined;
     const node = cardRef.current;
     if (!node || typeof IntersectionObserver === 'undefined') return undefined;
 
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          setInView(true);
-          observer.disconnect();
+        const entry = entries[entries.length - 1];
+        if (!entry) return;
+        const visible = entry.isIntersecting;
+        setInView(visible);
+        if (!visible) {
+          setLoaded(false);
         }
       },
-      { rootMargin: '180px' },
+      { rootMargin: '250px' },
     );
 
     observer.observe(node);
     return () => observer.disconnect();
-  }, [inView]);
+  }, []);
 
   const imgSrc = useMemo(() => {
     if (!inView || !plane.available) return '';
@@ -426,8 +442,11 @@ function LightboxModal({
   const [loadFailed, setLoadFailed] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
 
+  const modalRef = useRef(null);
   const stageRef = useRef(null);
   const dragOriginRef = useRef(null);
+  const activePointersRef = useRef(new Map());
+  const pinchRef = useRef(null);
   const closeBtnRef = useRef(null);
 
   const fullSrc = useMemo(
@@ -477,6 +496,31 @@ function LightboxModal({
 
   useEffect(() => {
     const onKeyDown = (e) => {
+      if (e.key === 'Tab') {
+        const modal = modalRef.current;
+        if (!modal) return;
+        const focusables = getVisibleFocusableElements(modal);
+        if (focusables.length === 0) {
+          e.preventDefault();
+          modal.focus();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (!modal.contains(active)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+        } else if (e.shiftKey && active === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && active === last) {
+          e.preventDefault();
+          first.focus();
+        }
+        return;
+      }
+
       if (e.key === 'Escape') {
         e.preventDefault();
         onClose();
@@ -524,12 +568,43 @@ function LightboxModal({
   const handlePointerDown = (e) => {
     if (!plane?.available || loadFailed) return;
     if (e.button !== 0 && e.pointerType === 'mouse') return;
-    dragOriginRef.current = { x: e.clientX - pan.x, y: e.clientY - pan.y };
     e.currentTarget.setPointerCapture(e.pointerId);
-    setDragging(true);
+    activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (activePointersRef.current.size === 2) {
+      const [p1, p2] = Array.from(activePointersRef.current.values());
+      const initialDistance = getPointerDistance(p1, p2);
+      dragOriginRef.current = null;
+      setDragging(false);
+      if (initialDistance > 0) {
+        pinchRef.current = { initialDistance, initialZoom: zoom };
+      }
+    } else if (activePointersRef.current.size === 1) {
+      pinchRef.current = null;
+      dragOriginRef.current = { x: e.clientX - pan.x, y: e.clientY - pan.y };
+      setDragging(true);
+    }
   };
 
   const handlePointerMove = (e) => {
+    if (!activePointersRef.current.has(e.pointerId)) return;
+    activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (activePointersRef.current.size >= 2 && pinchRef.current) {
+      const [p1, p2] = Array.from(activePointersRef.current.values());
+      const currentDistance = getPointerDistance(p1, p2);
+      if (currentDistance > 0) {
+        const nextZoom = clampZoom(
+          pinchRef.current.initialZoom * (currentDistance / pinchRef.current.initialDistance),
+        );
+        setZoom(nextZoom);
+        if (nextZoom <= 1) {
+          setPan({ x: 0, y: 0 });
+        }
+      }
+      return;
+    }
+
     if (!dragOriginRef.current) return;
     setPan({
       x: e.clientX - dragOriginRef.current.x,
@@ -537,9 +612,19 @@ function LightboxModal({
     });
   };
 
-  const handlePointerEnd = () => {
-    dragOriginRef.current = null;
-    setDragging(false);
+  const handlePointerEnd = (e) => {
+    activePointersRef.current.delete(e.pointerId);
+    if (activePointersRef.current.size < 2) {
+      pinchRef.current = null;
+    }
+    if (activePointersRef.current.size === 1) {
+      const [remaining] = Array.from(activePointersRef.current.values());
+      dragOriginRef.current = { x: remaining.x - pan.x, y: remaining.y - pan.y };
+      setDragging(true);
+    } else {
+      dragOriginRef.current = null;
+      setDragging(false);
+    }
   };
 
   const handleDoubleClick = () => {
@@ -558,10 +643,12 @@ function LightboxModal({
 
   return (
     <div
+      ref={modalRef}
       role="dialog"
       aria-modal="true"
       aria-labelledby="bitplane-lightbox-title"
-      className="fixed inset-0 z-50 flex flex-col bg-paper/95 backdrop-blur-md"
+      tabIndex={-1}
+      className="fixed inset-0 z-50 flex flex-col bg-paper/95 backdrop-blur-md focus:outline-none"
     >
       {/* Top Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-paper-raised px-3 py-2.5 sm:px-5">
@@ -784,7 +871,7 @@ function LightboxModal({
 
       {/* Footer Hint Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-paper-raised px-4 py-2 text-xs text-ink-muted">
-        <span>Drag to pan · Scroll or double-click to zoom</span>
+        <span>Drag to pan · Pinch, scroll, or double-click to zoom</span>
         <span className="font-mono text-[11px]">← / → navigate · + / - zoom · 0 reset · Esc close</span>
       </div>
     </div>
@@ -821,6 +908,8 @@ export default function BitPlaneViewer({
   const [downloadError, setDownloadError] = useState(null);
 
   const compareDragRef = useRef(null);
+  const comparePointersRef = useRef(new Map());
+  const comparePinchRef = useRef(null);
   const lastTriggerRef = useRef(null);
 
   const planeByKey = useMemo(() => {
@@ -934,13 +1023,44 @@ export default function BitPlaneViewer({
   const handleComparePanStart = useCallback(
     (e) => {
       if (e.button !== 0 && e.pointerType === 'mouse') return;
-      compareDragRef.current = { x: e.clientX - comparePan.x, y: e.clientY - comparePan.y };
       e.currentTarget.setPointerCapture(e.pointerId);
+      comparePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      if (comparePointersRef.current.size === 2) {
+        const [p1, p2] = Array.from(comparePointersRef.current.values());
+        const initialDistance = getPointerDistance(p1, p2);
+        compareDragRef.current = null;
+        if (initialDistance > 0) {
+          comparePinchRef.current = { initialDistance, initialZoom: compareZoom };
+        }
+      } else if (comparePointersRef.current.size === 1) {
+        comparePinchRef.current = null;
+        compareDragRef.current = { x: e.clientX - comparePan.x, y: e.clientY - comparePan.y };
+      }
     },
-    [comparePan.x, comparePan.y],
+    [comparePan.x, comparePan.y, compareZoom],
   );
 
   const handleComparePanMove = useCallback((e) => {
+    if (!comparePointersRef.current.has(e.pointerId)) return;
+    comparePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (comparePointersRef.current.size >= 2 && comparePinchRef.current) {
+      const [p1, p2] = Array.from(comparePointersRef.current.values());
+      const currentDistance = getPointerDistance(p1, p2);
+      if (currentDistance > 0) {
+        const nextZoom = clampZoom(
+          comparePinchRef.current.initialZoom *
+            (currentDistance / comparePinchRef.current.initialDistance),
+        );
+        setCompareZoom(nextZoom);
+        if (nextZoom <= 1) {
+          setComparePan({ x: 0, y: 0 });
+        }
+      }
+      return;
+    }
+
     if (!compareDragRef.current) return;
     setComparePan({
       x: e.clientX - compareDragRef.current.x,
@@ -948,9 +1068,24 @@ export default function BitPlaneViewer({
     });
   }, []);
 
-  const handleComparePanEnd = useCallback(() => {
-    compareDragRef.current = null;
-  }, []);
+  const handleComparePanEnd = useCallback(
+    (e) => {
+      comparePointersRef.current.delete(e.pointerId);
+      if (comparePointersRef.current.size < 2) {
+        comparePinchRef.current = null;
+      }
+      if (comparePointersRef.current.size === 1) {
+        const [remaining] = Array.from(comparePointersRef.current.values());
+        compareDragRef.current = {
+          x: remaining.x - comparePan.x,
+          y: remaining.y - comparePan.y,
+        };
+      } else {
+        compareDragRef.current = null;
+      }
+    },
+    [comparePan.x, comparePan.y],
+  );
 
   const visibleChannelGroups = useMemo(
     () =>

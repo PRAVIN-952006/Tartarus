@@ -20,7 +20,14 @@ const RESULT_TABS = [
 ];
 
 const TERMINAL_STATUSES = new Set(['done', 'completed', 'failed', 'expired']);
+const TRANSIENT_HTTP_STATUSES = new Set([408, 429]);
 const POLL_INTERVAL_MS = 2000;
+const MAX_BACKOFF_MS = 16000;
+const MAX_TRANSIENT_RETRIES = 5;
+
+function isTransientHttpStatus(status) {
+  return status >= 500 || TRANSIENT_HTTP_STATUSES.has(status);
+}
 
 export default function ResultPage() {
   const { id } = useParams();
@@ -34,6 +41,7 @@ export default function ResultPage() {
   const [submission, setSubmission] = useState(null);
   const [fetchState, setFetchState] = useState('loading');
   const [errorDetail, setErrorDetail] = useState('');
+  const [transientNotice, setTransientNotice] = useState('');
   const [reloadNonce, setReloadNonce] = useState(0);
   const tabRefs = useRef([]);
 
@@ -43,20 +51,41 @@ export default function ResultPage() {
     let cancelled = false;
     let pollTimer = null;
     let activeController = null;
+    let transientFailures = 0;
 
-    const schedulePoll = () => {
+    const schedulePoll = (delayMs = POLL_INTERVAL_MS) => {
       if (cancelled) return;
       pollTimer = window.setTimeout(() => {
         if (!cancelled) {
           fetchSubmission(true);
         }
-      }, POLL_INTERVAL_MS);
+      }, delayMs);
+    };
+
+    const handleTransientFailure = (reason) => {
+      transientFailures += 1;
+      if (transientFailures <= MAX_TRANSIENT_RETRIES) {
+        const backoffMs = Math.min(
+          POLL_INTERVAL_MS * 2 ** (transientFailures - 1),
+          MAX_BACKOFF_MS,
+        );
+        const seconds = Math.round(backoffMs / 1000);
+        setTransientNotice(
+          `${reason} Retrying automatically in ${seconds}s (attempt ${transientFailures}/${MAX_TRANSIENT_RETRIES})…`,
+        );
+        schedulePoll(backoffMs);
+        return;
+      }
+      setTransientNotice('');
+      setErrorDetail(`${reason} Automatic retries exhausted.`);
+      setFetchState('error');
     };
 
     async function fetchSubmission(isPoll = false) {
       if (!isPoll) {
         setFetchState('loading');
         setErrorDetail('');
+        setTransientNotice('');
       }
 
       activeController?.abort();
@@ -79,7 +108,14 @@ export default function ResultPage() {
           } catch {
             // Keep default HTTP error message when response is not JSON.
           }
+
+          if (isTransientHttpStatus(res.status)) {
+            handleTransientFailure(detail);
+            return;
+          }
+
           setSubmission(null);
+          setTransientNotice('');
           setErrorDetail(detail);
           setFetchState(res.status === 404 ? 'not_found' : 'error');
           return;
@@ -88,17 +124,18 @@ export default function ResultPage() {
         const data = await res.json();
         if (cancelled) return;
 
+        transientFailures = 0;
         setSubmission(data);
         setErrorDetail('');
+        setTransientNotice('');
         setFetchState('loaded');
 
         if (!TERMINAL_STATUSES.has(data?.status)) {
-          schedulePoll();
+          schedulePoll(POLL_INTERVAL_MS);
         }
       } catch (err) {
         if (cancelled || err?.name === 'AbortError') return;
-        setErrorDetail(err?.message || 'Unable to reach the analysis API.');
-        setFetchState('error');
+        handleTransientFailure(err?.message || 'Temporary network error.');
       }
     }
 
@@ -366,6 +403,24 @@ export default function ResultPage() {
           </Link>
         </div>
       </div>
+
+      {/* Transient Network Retry Banner */}
+      {!demoMode && transientNotice && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-gold/50 bg-paper-raised px-4 py-3 text-xs text-ink"
+        >
+          <div className="flex items-center gap-2">
+            <Loader2 className="h-4 w-4 shrink-0 animate-spin text-gold" aria-hidden="true" />
+            <span>{transientNotice}</span>
+          </div>
+          <button type="button" onClick={handleRetryFetch} className="btn btn-outline btn-sm h-7 px-2.5">
+            <RefreshCw className="h-3 w-3" aria-hidden="true" />
+            Retry now
+          </button>
+        </div>
+      )}
 
       {/* Live Progress Banner while Queued or Running */}
       {isPending && (
