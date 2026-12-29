@@ -213,12 +213,62 @@ def run_analyzer_isolated(
                 process.close()
 
 
+_STRUCTURAL_META_KEYS: frozenset[str] = frozenset(
+    {
+        "views",
+        "full",
+        "preview",
+        "full_res_files",
+        "preview_files",
+        "previews_downscaled",
+        "preview_dimensions",
+        "plane_ones_ratio",
+        "plane_entropy_bits",
+        "channel_summaries",
+        "contact_sheet_path",
+        "manifest_path",
+        "reconstruction",
+        "sixteen_bit",
+        "low_bit_planes",
+        "total_output_bytes",
+        "width",
+        "height",
+        "pixels",
+        "source_mode",
+        "frames",
+    }
+)
+
+_CANONICAL_VIEW_KEYS: frozenset[str] = frozenset(
+    {
+        *(f"{ch}_bit_{bit}" for ch in ("r", "g", "b", "a") for bit in range(8)),
+        *(f"{ch}_low_{bit}" for ch in ("r", "g", "b", "a") for bit in range(8)),
+        "rgb_lsb",
+        *(f"remap_{idx}" for idx in range(4)),
+    }
+)
+
+
+def _safe_redaction_placeholder(secret: str, *, bracketed: bool) -> str:
+    """Return a redaction token that never contains ``secret`` itself."""
+    candidates = (
+        ("[redacted]", "[xxxx]", "[____]")
+        if bracketed
+        else ("redacted", "xxxx", "____")
+    )
+    for token in candidates:
+        if secret not in token:
+            return token
+    return "[*]" if bracketed else "x"
+
+
 def _redact_secrets(value: Any, secret: str | None) -> Any:
     """Recursively scrub a decrypted passphrase before persisting results."""
     if not secret:
         return value
+    token = _safe_redaction_placeholder(secret, bracketed=True)
     if isinstance(value, str):
-        return value.replace(secret, "[redacted]")
+        return value.replace(secret, token)
     if isinstance(value, list):
         return [_redact_secrets(item, secret) for item in value]
     if isinstance(value, dict):
@@ -231,11 +281,12 @@ def _redact_secrets(value: Any, secret: str | None) -> Any:
 
 def _redact_path_segments(posix: PurePosixPath, secret: str) -> PurePosixPath:
     """Replace occurrences of ``secret`` in every path segment with safe text."""
+    token = _safe_redaction_placeholder(secret, bracketed=False)
     parts: list[str] = []
     for part in posix.parts:
-        replaced = part.replace(secret, "redacted")
+        replaced = part.replace(secret, token)
         if replaced in {"", ".", ".."}:
-            replaced = "redacted"
+            replaced = token
         parts.append(replaced)
     return PurePosixPath(*parts)
 
@@ -345,8 +396,12 @@ def _redact_meta_with_artifact_map(
     value: Any,
     secret: str | None,
     path_map: dict[str, str],
+    *,
+    preserve_canonical_keys: bool = False,
 ) -> Any:
-    """Recursively redact secrets in meta while mapping known artifact paths."""
+    """Recursively redact sensitive meta values while preserving structural schema keys
+    and mapping known artifact paths to their sanitized on-disk paths.
+    """
     if isinstance(value, str):
         if path_map:
             norm = _normalize_artifact_relpath(value)
@@ -354,12 +409,34 @@ def _redact_meta_with_artifact_map(
                 return path_map[norm]
         return _redact_secrets(value, secret)
     if isinstance(value, list):
-        return [_redact_meta_with_artifact_map(item, secret, path_map) for item in value]
+        return [
+            _redact_meta_with_artifact_map(
+                item,
+                secret,
+                path_map,
+                preserve_canonical_keys=preserve_canonical_keys,
+            )
+            for item in value
+        ]
     if isinstance(value, dict):
-        return {
-            _redact_secrets(k, secret): _redact_meta_with_artifact_map(v, secret, path_map)
-            for k, v in value.items()
-        }
+        out: dict[Any, Any] = {}
+        for k, v in value.items():
+            keep_key = isinstance(k, str) and (
+                k in _STRUCTURAL_META_KEYS
+                or (preserve_canonical_keys and k in _CANONICAL_VIEW_KEYS)
+            )
+            new_key = k if keep_key else _redact_secrets(k, secret)
+            child_preserve = preserve_canonical_keys or (
+                isinstance(k, str)
+                and k in {"views", "plane_ones_ratio", "plane_entropy_bits"}
+            )
+            out[new_key] = _redact_meta_with_artifact_map(
+                v,
+                secret,
+                path_map,
+                preserve_canonical_keys=child_preserve,
+            )
+        return out
     return value
 
 

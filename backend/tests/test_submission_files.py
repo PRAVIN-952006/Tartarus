@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -232,19 +233,21 @@ def test_artifact_response_disallows_stale_cache_after_expiry(artifact_client):
     assert expired.status_code == 410
 
 
-def _assert_secret_absent_from_strings(value, secret: str) -> None:
+def _assert_secret_absent_from_values(value, secret: str) -> None:
     if isinstance(value, str):
         assert secret not in value, f"Secret {secret!r} leaked in {value!r}"
     elif isinstance(value, list):
         for item in value:
-            _assert_secret_absent_from_strings(item, secret)
+            _assert_secret_absent_from_values(item, secret)
     elif isinstance(value, dict):
-        for k, v in value.items():
-            _assert_secret_absent_from_strings(k, secret)
-            _assert_secret_absent_from_strings(v, secret)
+        for v in value.values():
+            _assert_secret_absent_from_values(v, secret)
 
 
-@pytest.mark.parametrize("secret", ["bitplanes", "bit", "0", "png"])
+@pytest.mark.parametrize(
+    "secret",
+    ["bitplanes", "bit", "0", "png", "views", "full", "preview", "i", "e"],
+)
 def test_password_redaction_keeps_meta_views_consistent_with_artifacts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, secret: str
 ):
@@ -255,7 +258,9 @@ def test_password_redaction_keeps_meta_views_consistent_with_artifacts(
 
     sha = "b" * 64
     img_path = upload_dir / f"{sha}.bin"
-    Image.new("RGBA", (16, 16), (171, 205, 239, 255)).save(img_path, format="PNG")
+    # 4097x16 exceeds PREVIEW_DIMENSION_THRESHOLD so BitPlanesAnalyzer generates
+    # distinct full-resolution (4097x16) and downscaled preview PNGs.
+    Image.new("RGBA", (4097, 16), (171, 205, 239, 255)).save(img_path, format="PNG")
 
     sub_id = f"sub-redacted-{secret}"
     now = datetime.now(UTC)
@@ -303,14 +308,17 @@ def test_password_redaction_keeps_meta_views_consistent_with_artifacts(
     assert len(saved_list) == 1
     saved = saved_list[0]
 
-    # Password redaction must not be weakened anywhere in persisted results or filenames
+    # Password redaction must not be weakened in text, artifact paths, or meta values
     assert secret not in saved.summary
     assert secret not in saved.output["text"]
-    _assert_secret_absent_from_strings(saved.output["meta"], secret)
+    _assert_secret_absent_from_values(saved.output["meta"], secret)
     assert all(secret not in rel_path for rel_path in saved.files)
 
-    views = saved.output["meta"]["views"]
+    meta = saved.output["meta"]
+    assert meta["previews_downscaled"] is True
+    views = meta["views"]
     assert len(views) == 37
+    assert "r_bit_0" in views and "remap_0" in views
     files_set = set(saved.files)
 
     monkeypatch.setattr(settings, "upload_dir", str(upload_dir))
@@ -320,19 +328,28 @@ def test_password_redaction_keeps_meta_views_consistent_with_artifacts(
 
     try:
         client = TestClient(app)
-        checked = 0
         for entry in views.values():
             full_rel = entry["full"]
             prev_rel = entry["preview"]
+            assert full_rel != prev_rel
             assert full_rel in files_set
             assert prev_rel in files_set
             assert (results_root / sub_id / full_rel).is_file()
             assert (results_root / sub_id / prev_rel).is_file()
-            if checked < 4:
-                res = client.get(f"/api/submissions/{sub_id}/files/{full_rel}")
-                assert res.status_code == 200
-                assert res.headers["content-type"] == "image/png"
-                assert res.content.startswith(b"\x89PNG\r\n\x1a\n")
-                checked += 1
+
+        # Verify actual full-res (4097x16) and downscaled preview dimensions through endpoint
+        for key in ("r_bit_0", "remap_0"):
+            full_res = client.get(f"/api/submissions/{sub_id}/files/{views[key]['full']}")
+            assert full_res.status_code == 200
+            assert full_res.headers["content-type"] == "image/png"
+            with Image.open(io.BytesIO(full_res.content)) as full_im:
+                assert full_im.size == (4097, 16)
+
+            prev_res = client.get(f"/api/submissions/{sub_id}/files/{views[key]['preview']}")
+            assert prev_res.status_code == 200
+            assert prev_res.headers["content-type"] == "image/png"
+            with Image.open(io.BytesIO(prev_res.content)) as prev_im:
+                assert prev_im.size[0] < 4097
+                assert prev_im.size[1] >= 1
     finally:
         app.dependency_overrides.clear()

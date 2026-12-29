@@ -111,26 +111,45 @@ function extractViewsMap(toolResult, explicitViews) {
   if (output?.views && typeof output.views === 'object') {
     return output.views;
   }
-  if (Array.isArray(toolResult?.files) && toolResult.files.length > 0) {
+  const fullResFiles = output?.meta?.full_res_files;
+  const previewFiles = output?.meta?.preview_files;
+  if (Array.isArray(fullResFiles) && fullResFiles.length > 0) {
     const inferred = {};
-    const previews = {};
+    const previewByName = {};
+    if (Array.isArray(previewFiles)) {
+      for (const p of previewFiles) {
+        if (typeof p !== 'string') continue;
+        const stem = p.split('/').pop()?.replace(/\.[^.]+$/, '');
+        if (stem) previewByName[stem] = p;
+      }
+    }
+    for (const f of fullResFiles) {
+      if (typeof f !== 'string') continue;
+      const stem = f.split('/').pop()?.replace(/\.[^.]+$/, '');
+      if (!stem || stem === 'contact_sheet') continue;
+      inferred[stem] = { full: f, preview: previewByName[stem] || f };
+    }
+    if (Object.keys(inferred).length > 0) return inferred;
+  }
+
+  if (Array.isArray(toolResult?.files) && toolResult.files.length > 0) {
+    const grouped = new Map();
     for (const filePath of toolResult.files) {
       if (typeof filePath !== 'string' || !filePath.endsWith('.png')) continue;
       if (filePath.endsWith('contact_sheet.png')) continue;
-      const baseName = filePath.split('/').pop()?.replace(/\.png$/i, '');
+      const segments = filePath.split('/').filter(Boolean);
+      const baseName = segments[segments.length - 1]?.replace(/\.png$/i, '');
       if (!baseName) continue;
-      if (filePath.includes('/previews/')) {
-        previews[baseName] = filePath;
-      } else {
-        inferred[baseName] = { full: filePath, preview: previews[baseName] || filePath };
-      }
+      if (!grouped.has(baseName)) grouped.set(baseName, []);
+      grouped.get(baseName).push({ filePath, depth: segments.length });
     }
-    for (const [key, previewPath] of Object.entries(previews)) {
-      if (inferred[key]) {
-        inferred[key].preview = previewPath;
-      } else {
-        inferred[key] = { full: null, preview: previewPath };
-      }
+    const inferred = {};
+    for (const [key, candidates] of grouped.entries()) {
+      // Shallowest path (e.g. bitplanes/r_bit_0.png) is full-res; deeper nested paths are previews.
+      candidates.sort((a, b) => a.depth - b.depth);
+      const fullEntry = candidates[0];
+      const previewEntry = candidates.find((c) => c.depth > fullEntry.depth) || fullEntry;
+      inferred[key] = { full: fullEntry.filePath, preview: previewEntry.filePath };
     }
     if (Object.keys(inferred).length > 0) return inferred;
   }
