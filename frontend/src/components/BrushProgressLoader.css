@@ -1,0 +1,80 @@
+.enso-loader {
+  position: relative;
+  width: var(--size, 220px);
+  aspect-ratio: 1;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.enso-loader svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  animation: enso-spin 9s linear infinite;
+  overflow: visible;
+}
+
+.enso-loader .brush {
+  fill: none;
+  stroke: var(--crimson);
+  stroke-linecap: round;
+  stroke-width: 9;
+  stroke-dasharray: 520 120;
+  animation: enso-brush 2.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.enso-loader .bristle {
+  fill: none;
+  stroke: var(--crimson);
+  stroke-linecap: round;
+  stroke-width: 2;
+  opacity: 0.45;
+  stroke-dasharray: 300 340;
+  animation: enso-brush 2.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  animation-delay: -0.25s;
+}
+
+.enso-loader .inner {
+  position: relative;
+  text-align: center;
+  display: grid;
+  gap: 2px;
+}
+
+.enso-loader .inner b {
+  font: 650 calc(var(--size, 220px) * 0.2) / 1 var(--font-sans);
+  letter-spacing: -0.04em;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.enso-loader .inner span {
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+@keyframes enso-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes enso-brush {
+  0% {
+    stroke-dashoffset: 640;
+  }
+  70%,
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .enso-loader svg,
+  .enso-loader .brush,
+  .enso-loader .bristle {
+    animation: none;
+  }
+}
