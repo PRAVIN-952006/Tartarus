@@ -44,6 +44,18 @@ export function mergeSubmissionSnapshot(current, snapshot) {
 
   const base = isSameSubmission(current, snapshot) ? current : null;
 
+  if (snapshot.status === 'expired') {
+    return {
+      ...(base || {}),
+      ...snapshot,
+      status: 'expired',
+      progress: 0,
+      completed_tools: 0,
+      total_tools: 0,
+      results: [],
+    };
+  }
+
   const mergedByTool = new Map();
   if (Array.isArray(base?.results)) {
     for (const item of base.results) {
@@ -145,32 +157,35 @@ export function mergeProgressUpdate(current, payload) {
         results: [],
       };
 
-  const results = normalizeResults(base.results);
-  const completedTools =
-    payload.status === 'expired'
-      ? 0
-      : Math.max(
-          typeof payload.completed_tools === 'number'
-            ? payload.completed_tools
-            : base.completed_tools ?? 0,
-          results.length,
-        );
-  const totalTools =
-    payload.status === 'expired'
-      ? 0
-      : Math.max(
-          typeof payload.total_tools === 'number' ? payload.total_tools : base.total_tools ?? 0,
-          completedTools,
-        );
+  const isExpired = payload.status === 'expired';
+  const results = isExpired ? [] : normalizeResults(base.results);
+  const completedTools = isExpired
+    ? 0
+    : Math.max(
+        typeof payload.completed_tools === 'number'
+          ? payload.completed_tools
+          : base.completed_tools ?? 0,
+        results.length,
+      );
+  const totalTools = isExpired
+    ? 0
+    : Math.max(
+        typeof payload.total_tools === 'number' ? payload.total_tools : base.total_tools ?? 0,
+        completedTools,
+      );
 
   return {
     ...base,
     submission_id: payload.submission_id ?? base.submission_id,
     status: payload.status ?? base.status,
-    progress: typeof payload.progress === 'number' ? payload.progress : base.progress ?? 0,
+    progress: isExpired
+      ? 0
+      : typeof payload.progress === 'number'
+        ? payload.progress
+        : base.progress ?? 0,
     completed_tools: completedTools,
     total_tools: totalTools,
-    results: payload.status === 'expired' ? [] : results,
+    results,
   };
 }
 

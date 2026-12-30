@@ -333,6 +333,7 @@ def test_sse_streams_live_events_deduplicates_and_scopes_to_submission() -> None
         "snapshot",
         "tool_finished",
         "tool_finished",
+        "snapshot",
         "done",
     ]
     assert [r["tool"] for r in frames[0]["data"]["results"]] == ["exif"]
@@ -503,6 +504,130 @@ def test_sse_db_check_emits_final_snapshot_and_closes_when_failed_event_lost(
     assert res.status_code == 200
     frames = _parse_sse_frames(res.text)
     assert [f["event"] for f in frames] == ["snapshot", "snapshot", "failed"]
+    assert frames[1]["data"]["status"] == "failed"
+    assert frames[2]["data"]["status"] == "failed"
+    assert pubsub.closed is True
+
+
+def test_sse_recovers_dropped_tool_finished_via_final_snapshot_before_done() -> None:
+    """If a tool_finished publish is dropped before done, a final DB snapshot recovers it."""
+    sub_running = _make_submission("sub-dropped-done", status="running", planned_analyzers=2)
+    sub_done = _make_submission("sub-dropped-done", status="completed", planned_analyzers=2)
+    t1 = _make_tool_result(sub_running.id, "exif")
+    t2 = _make_tool_result(sub_running.id, "strings")
+
+    class _SeqSubRepo(_FakeSubmissionRepo):
+        def __init__(self) -> None:
+            super().__init__({sub_running.id: sub_running})
+            self.calls = 0
+
+        async def get(self, submission_id: str) -> Submission | None:
+            self.calls += 1
+            # 1: initial endpoint check, 2: post-subscribe snapshot, 3: pre-done final snapshot
+            return sub_done if self.calls >= 3 else sub_running
+
+    class _SeqToolRepo(_FakeToolResultRepo):
+        def __init__(self) -> None:
+            super().__init__({sub_running.id: [t1]})
+            self.calls = 0
+
+        async def list_for_submission(self, submission_id: str) -> list[ToolResult]:
+            self.calls += 1
+            # 1: initial snapshot only has t1; 2: final DB snapshot has both t1 and t2
+            return [t1, t2] if self.calls >= 2 else [t1]
+
+    sub_repo = _SeqSubRepo()
+    tool_repo = _SeqToolRepo()
+    pubsub = _FakePubSub()
+    # Intermediate tool_finished for t2 ("strings") was dropped; only done reaches Pub/Sub.
+    pubsub.push(
+        "done",
+        {
+            "submission_id": sub_running.id,
+            "status": "done",
+            "progress": 100,
+            "completed_tools": 2,
+            "total_tools": 2,
+        },
+    )
+
+    @asynccontextmanager
+    async def dropped_sub(_sid: str) -> AsyncIterator[_FakePubSub]:
+        try:
+            yield pubsub
+        finally:
+            pubsub.closed = True
+
+    _override_repos(sub_repo, tool_repo, dropped_sub)
+    client = TestClient(app)
+    res = client.get(f"/api/submissions/{sub_running.id}/events")
+    assert res.status_code == 200
+    frames = _parse_sse_frames(res.text)
+    assert [f["event"] for f in frames] == ["snapshot", "snapshot", "done"]
+    assert [r["tool"] for r in frames[0]["data"]["results"]] == ["exif"]
+    assert [r["tool"] for r in frames[1]["data"]["results"]] == ["exif", "strings"]
+    assert frames[1]["data"]["status"] == "done"
+    assert frames[1]["data"]["completed_tools"] == 2
+    assert frames[1]["data"]["progress"] == 100
+    assert frames[2]["data"]["status"] == "done"
+    assert pubsub.closed is True
+
+
+def test_sse_recovers_dropped_tool_finished_via_final_snapshot_before_failed() -> None:
+    """If a tool_finished publish is dropped before failed, a final DB snapshot recovers it."""
+    sub_running = _make_submission("sub-dropped-fail", status="running", planned_analyzers=2)
+    sub_failed = _make_submission("sub-dropped-fail", status="failed", planned_analyzers=2)
+    t1 = _make_tool_result(sub_running.id, "exif")
+    t2 = _make_tool_result(sub_running.id, "strings", status="error")
+
+    class _SeqSubRepo(_FakeSubmissionRepo):
+        def __init__(self) -> None:
+            super().__init__({sub_running.id: sub_running})
+            self.calls = 0
+
+        async def get(self, submission_id: str) -> Submission | None:
+            self.calls += 1
+            return sub_failed if self.calls >= 3 else sub_running
+
+    class _SeqToolRepo(_FakeToolResultRepo):
+        def __init__(self) -> None:
+            super().__init__({sub_running.id: [t1]})
+            self.calls = 0
+
+        async def list_for_submission(self, submission_id: str) -> list[ToolResult]:
+            self.calls += 1
+            return [t1, t2] if self.calls >= 2 else [t1]
+
+    sub_repo = _SeqSubRepo()
+    tool_repo = _SeqToolRepo()
+    pubsub = _FakePubSub()
+    # Intermediate tool_finished for t2 was dropped; only failed reaches Pub/Sub.
+    pubsub.push(
+        "failed",
+        {
+            "submission_id": sub_running.id,
+            "status": "failed",
+            "progress": 50,
+            "completed_tools": 2,
+            "total_tools": 2,
+        },
+    )
+
+    @asynccontextmanager
+    async def dropped_sub(_sid: str) -> AsyncIterator[_FakePubSub]:
+        try:
+            yield pubsub
+        finally:
+            pubsub.closed = True
+
+    _override_repos(sub_repo, tool_repo, dropped_sub)
+    client = TestClient(app)
+    res = client.get(f"/api/submissions/{sub_running.id}/events")
+    assert res.status_code == 200
+    frames = _parse_sse_frames(res.text)
+    assert [f["event"] for f in frames] == ["snapshot", "snapshot", "failed"]
+    assert [r["tool"] for r in frames[0]["data"]["results"]] == ["exif"]
+    assert [r["tool"] for r in frames[1]["data"]["results"]] == ["exif", "strings"]
     assert frames[1]["data"]["status"] == "failed"
     assert frames[2]["data"]["status"] == "failed"
     assert pubsub.closed is True

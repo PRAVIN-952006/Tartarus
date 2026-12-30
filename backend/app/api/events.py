@@ -260,6 +260,36 @@ async def stream_submission_events(
                                 continue
                             sent_tools.add(tool_name)
 
+                    if event_name in {"done", "failed"}:
+                        latest = await submissions.get(submission_id)
+                        if latest is not None:
+                            if _is_expired(latest.status, latest.expires_at):
+                                seq += 1
+                                yield format_sse(
+                                    "expired",
+                                    {
+                                        "submission_id": latest.id,
+                                        "status": "expired",
+                                        "progress": 0,
+                                        "completed_tools": 0,
+                                        "total_tools": 0,
+                                    },
+                                    event_id=f"{submission_id}:expired:{seq}",
+                                )
+                                break
+                            latest_results = await tools.list_for_submission(
+                                submission_id
+                            )
+                            latest_snapshot = build_snapshot_payload(
+                                latest, latest_results
+                            )
+                            seq += 1
+                            yield format_sse(
+                                "snapshot",
+                                latest_snapshot,
+                                event_id=f"{submission_id}:snapshot:{seq}",
+                            )
+
                     seq += 1
                     last_activity = monotonic()
                     yield format_sse(

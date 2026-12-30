@@ -409,6 +409,38 @@ describe('useSubmission state reducers', () => {
     });
     assert.equal(expired.status, 'expired');
     assert.equal(expired.results.length, 0);
+    assert.equal(expired.completed_tools, 0);
+    assert.equal(expired.total_tools, 0);
+    assert.equal(expired.progress, 0);
+  });
+
+  it('clears cached results and counters immediately on an expired snapshot', () => {
+    const cached = {
+      submission_id: 'sub-exp',
+      status: 'running',
+      progress: 66,
+      completed_tools: 2,
+      total_tools: 3,
+      results: [
+        { tool: 'exif', status: 'ok', summary: 'EXIF', duration_ms: 10 },
+        { tool: 'strings', status: 'ok', summary: 'Strings', duration_ms: 20 },
+      ],
+    };
+
+    const expired = mergeSubmissionSnapshot(cached, {
+      submission_id: 'sub-exp',
+      status: 'expired',
+      progress: 0,
+      completed_tools: 0,
+      total_tools: 0,
+      results: [],
+    });
+
+    assert.equal(expired.status, 'expired');
+    assert.deepEqual(expired.results, []);
+    assert.equal(expired.completed_tools, 0);
+    assert.equal(expired.total_tools, 0);
+    assert.equal(expired.progress, 0);
   });
 });
 
@@ -700,6 +732,47 @@ describe('useSubmission hook lifecycle', () => {
 
     assert.equal(fetchCount, 2);
     assert.equal(env.eventSources.length, 2);
+
+    harness.unmount();
+  });
+
+  it('clears cached tool cards and counters immediately when an expired snapshot arrives', async () => {
+    globalThis.fetch = async () =>
+      makeJsonResponse({
+        submission_id: 'sub-exp-live',
+        status: 'running',
+        progress: 50,
+        completed_tools: 1,
+        total_tools: 2,
+        results: [{ tool: 'exif', status: 'ok', summary: 'EXIF', duration_ms: 12 }],
+      });
+
+    const harness = createHookHarness(useSubmission, ['sub-exp-live']);
+    await env.flushMicrotasks();
+
+    assert.deepEqual(
+      harness.current.submission?.results.map((r) => r.tool),
+      ['exif'],
+    );
+    assert.equal(harness.current.submission?.completed_tools, 1);
+
+    const source = env.eventSources[0];
+    source.emit('snapshot', {
+      submission_id: 'sub-exp-live',
+      status: 'expired',
+      progress: 0,
+      completed_tools: 0,
+      total_tools: 0,
+      results: [],
+    });
+
+    assert.equal(harness.current.submission?.status, 'expired');
+    assert.deepEqual(harness.current.submission?.results, []);
+    assert.equal(harness.current.submission?.completed_tools, 0);
+    assert.equal(harness.current.submission?.total_tools, 0);
+    assert.equal(harness.current.submission?.progress, 0);
+    assert.equal(source.closed, true);
+    assert.equal(harness.current.connectionMode, 'closed');
 
     harness.unmount();
   });
