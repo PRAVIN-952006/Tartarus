@@ -2,11 +2,12 @@ import { useCallback, useEffect, useState } from 'react';
 
 export const TERMINAL_STATUSES = new Set(['done', 'completed', 'failed', 'expired']);
 export const POLL_INTERVAL_MS = 2000;
+export const MAX_SSE_RECONNECT_ATTEMPTS = 2;
+export const SSE_STABILITY_RESET_MS = 10000;
 
 const TRANSIENT_HTTP_STATUSES = new Set([408, 429]);
 const MAX_BACKOFF_MS = 16000;
 const MAX_TRANSIENT_RETRIES = 5;
-const MAX_SSE_RECONNECT_ATTEMPTS = 2;
 
 export function isTerminalStatus(status) {
   return TERMINAL_STATUSES.has(status);
@@ -14,6 +15,12 @@ export function isTerminalStatus(status) {
 
 function isTransientHttpStatus(status) {
   return status >= 500 || TRANSIENT_HTTP_STATUSES.has(status);
+}
+
+function isSameSubmission(current, incoming) {
+  if (!current || typeof current !== 'object') return false;
+  if (!current.submission_id || !incoming?.submission_id) return true;
+  return current.submission_id === incoming.submission_id;
 }
 
 function normalizeResults(results) {
@@ -29,14 +36,17 @@ function normalizeResults(results) {
 
 /**
  * Merge a full submission snapshot (from SSE `snapshot` or REST `GET /api/submissions/{id}`)
- * with any already-received tool results, preventing duplicates and missed tools on reconnect.
+ * with any already-received tool results for the same submission, preventing duplicates
+ * and missed tools on reconnect while isolating distinct submissions.
  */
 export function mergeSubmissionSnapshot(current, snapshot) {
   if (!snapshot || typeof snapshot !== 'object') return current;
 
+  const base = isSameSubmission(current, snapshot) ? current : null;
+
   const mergedByTool = new Map();
-  if (Array.isArray(current?.results)) {
-    for (const item of current.results) {
+  if (Array.isArray(base?.results)) {
+    for (const item of base.results) {
       if (item?.tool) mergedByTool.set(item.tool, item);
     }
   }
@@ -57,7 +67,7 @@ export function mergeSubmissionSnapshot(current, snapshot) {
   );
 
   return {
-    ...(current || {}),
+    ...(base || {}),
     ...snapshot,
     completed_tools: completedTools,
     total_tools: totalTools,
@@ -67,19 +77,21 @@ export function mergeSubmissionSnapshot(current, snapshot) {
 
 /**
  * Merge a single `tool_finished` SSE event into the current submission state,
- * deduplicating by `result.tool`.
+ * deduplicating by `result.tool` and isolating distinct submissions.
  */
 export function mergeToolResult(current, payload) {
   if (!payload || typeof payload !== 'object') return current;
 
-  const base = current || {
-    submission_id: payload.submission_id,
-    status: payload.status || 'running',
-    progress: payload.progress ?? 0,
-    completed_tools: 0,
-    total_tools: payload.total_tools ?? 0,
-    results: [],
-  };
+  const base = isSameSubmission(current, payload)
+    ? current
+    : {
+        submission_id: payload.submission_id,
+        status: payload.status || 'running',
+        progress: payload.progress ?? 0,
+        completed_tools: 0,
+        total_tools: payload.total_tools ?? 0,
+        results: [],
+      };
 
   const existing = normalizeResults(base.results);
   const nextResult = payload.result;
@@ -116,19 +128,22 @@ export function mergeToolResult(current, payload) {
 }
 
 /**
- * Merge a `progress`, `done`, `failed`, or `expired` SSE event without losing collected results.
+ * Merge a `progress`, `done`, `failed`, or `expired` SSE event without losing collected results
+ * for the same submission.
  */
 export function mergeProgressUpdate(current, payload) {
   if (!payload || typeof payload !== 'object') return current;
 
-  const base = current || {
-    submission_id: payload.submission_id,
-    status: payload.status || 'queued',
-    progress: 0,
-    completed_tools: 0,
-    total_tools: 0,
-    results: [],
-  };
+  const base = isSameSubmission(current, payload)
+    ? current
+    : {
+        submission_id: payload.submission_id,
+        status: payload.status || 'queued',
+        progress: 0,
+        completed_tools: 0,
+        total_tools: 0,
+        results: [],
+      };
 
   const results = normalizeResults(base.results);
   const completedTools =
@@ -171,8 +186,9 @@ function parseEventData(event) {
  * Live submission hook:
  * - Connects to `GET /api/submissions/{id}/events` via EventSource (SSE) for real-time updates.
  * - Handles reconnects and recovers missed results via DB snapshots without duplicates.
- * - Automatically falls back to polling every 2s if SSE fails or is unsupported.
- * - Closes EventSource, timers, and in-flight requests on completion, unmount, or pagehide.
+ * - Automatically falls back to polling every 2s if SSE fails repeatedly or is unsupported.
+ * - Closes EventSource, timers, and in-flight requests on completion, unmount, or pagehide,
+ *   and restores synchronization on persisted pageshow for unfinished submissions.
  */
 export function useSubmission(submissionId, { enabled = true } = {}) {
   const [submission, setSubmission] = useState(null);
@@ -192,9 +208,11 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
     }
 
     let disposed = false;
+    let paused = false;
     let isTerminal = false;
     let eventSource = null;
     let pollTimer = null;
+    let sseStabilityTimer = null;
     let activeController = null;
     let transientFailures = 0;
     let sseErrorCount = 0;
@@ -207,7 +225,26 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
       }
     };
 
+    const clearSseStabilityTimer = () => {
+      if (sseStabilityTimer !== null) {
+        window.clearTimeout(sseStabilityTimer);
+        sseStabilityTimer = null;
+      }
+    };
+
+    const scheduleSseStabilityReset = () => {
+      clearSseStabilityTimer();
+      if (disposed || paused || isTerminal || usingPollingFallback) return;
+      sseStabilityTimer = window.setTimeout(() => {
+        sseStabilityTimer = null;
+        if (!disposed && !paused && !isTerminal && !usingPollingFallback && eventSource !== null) {
+          sseErrorCount = 0;
+        }
+      }, SSE_STABILITY_RESET_MS);
+    };
+
     const closeEventSource = () => {
+      clearSseStabilityTimer();
       if (eventSource !== null) {
         eventSource.close();
         eventSource = null;
@@ -222,10 +259,11 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
     };
 
     const schedulePoll = (delayMs = POLL_INTERVAL_MS) => {
-      if (disposed) return;
+      if (disposed || paused) return;
       clearPollTimer();
       pollTimer = window.setTimeout(() => {
-        if (!disposed) {
+        pollTimer = null;
+        if (!disposed && !paused) {
           fetchSnapshot({ isPoll: true });
         }
       }, delayMs);
@@ -252,7 +290,7 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
     };
 
     const startPollingFallback = (notice) => {
-      if (disposed || usingPollingFallback) return;
+      if (disposed || paused || usingPollingFallback) return;
       usingPollingFallback = true;
       closeEventSource();
       setConnectionMode('polling');
@@ -263,7 +301,7 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
     };
 
     const openEventStream = () => {
-      if (disposed || usingPollingFallback) return;
+      if (disposed || paused || usingPollingFallback) return;
       if (typeof window === 'undefined' || typeof window.EventSource === 'undefined') {
         startPollingFallback('');
         return;
@@ -275,11 +313,17 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
       eventSource = source;
       setConnectionMode('sse');
 
+      source.addEventListener('open', () => {
+        if (disposed || paused || source !== eventSource) return;
+        if (sseStabilityTimer === null) {
+          scheduleSseStabilityReset();
+        }
+      });
+
       source.addEventListener('snapshot', (event) => {
-        if (disposed) return;
+        if (disposed || paused || source !== eventSource) return;
         const payload = parseEventData(event);
         if (!payload) return;
-        sseErrorCount = 0;
         transientFailures = 0;
         setSubmission((prev) => mergeSubmissionSnapshot(prev, payload));
         setErrorDetail('');
@@ -289,14 +333,17 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
         if (isTerminalStatus(payload.status)) {
           isTerminal = true;
           teardownAll();
+          return;
         }
+        scheduleSseStabilityReset();
       });
 
       source.addEventListener('progress', (event) => {
-        if (disposed) return;
+        if (disposed || paused || source !== eventSource) return;
         const payload = parseEventData(event);
         if (!payload) return;
         sseErrorCount = 0;
+        clearSseStabilityTimer();
         setSubmission((prev) => mergeProgressUpdate(prev, payload));
         setFetchState('loaded');
         setTransientNotice('');
@@ -304,10 +351,11 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
       });
 
       source.addEventListener('tool_finished', (event) => {
-        if (disposed) return;
+        if (disposed || paused || source !== eventSource) return;
         const payload = parseEventData(event);
         if (!payload) return;
         sseErrorCount = 0;
+        clearSseStabilityTimer();
         setSubmission((prev) => mergeToolResult(prev, payload));
         setFetchState('loaded');
         setTransientNotice('');
@@ -315,7 +363,7 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
       });
 
       const handleTerminalEvent = (event) => {
-        if (disposed) return;
+        if (disposed || paused || source !== eventSource) return;
         isTerminal = true;
         const payload = parseEventData(event);
         if (payload) {
@@ -332,7 +380,8 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
       source.addEventListener('expired', handleTerminalEvent);
 
       source.onerror = () => {
-        if (disposed || usingPollingFallback) return;
+        if (disposed || paused || usingPollingFallback || source !== eventSource) return;
+        clearSseStabilityTimer();
         sseErrorCount += 1;
         if (sseErrorCount <= MAX_SSE_RECONNECT_ATTEMPTS && source.readyState !== 2) {
           setConnectionMode('reconnecting');
@@ -346,7 +395,10 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
     };
 
     async function fetchSnapshot({ isPoll = false } = {}) {
+      if (disposed || paused) return;
+
       if (!isPoll) {
+        setSubmission(null);
         setFetchState('loading');
         setErrorDetail('');
         setTransientNotice('');
@@ -360,7 +412,7 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
         const res = await fetch(`/api/submissions/${encodeURIComponent(submissionId)}`, {
           signal: controller.signal,
         });
-        if (disposed) return;
+        if (disposed || paused) return;
 
         if (!res.ok) {
           let detail = `Server returned HTTP ${res.status}.`;
@@ -388,7 +440,7 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
         }
 
         const data = await res.json();
-        if (disposed) return;
+        if (disposed || paused) return;
 
         transientFailures = 0;
         setSubmission((prev) => mergeSubmissionSnapshot(prev, data));
@@ -412,20 +464,20 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
           openEventStream();
         }
       } catch (err) {
-        if (disposed || err?.name === 'AbortError') return;
+        if (disposed || paused || err?.name === 'AbortError') return;
         handleTransientFailure(err?.message || 'Temporary network error.');
       }
     }
 
     const handleOffline = () => {
-      if (disposed || isTerminal) return;
+      if (disposed || paused || isTerminal) return;
       teardownAll();
       setConnectionMode('reconnecting');
       setTransientNotice('Network offline — waiting to reconnect…');
     };
 
     const handleOnline = () => {
-      if (disposed || isTerminal) return;
+      if (disposed || paused || isTerminal) return;
       sseErrorCount = 0;
       transientFailures = 0;
       setTransientNotice('Back online — syncing missed results…');
@@ -433,13 +485,25 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
     };
 
     const handlePageHide = () => {
-      disposed = true;
+      if (disposed) return;
+      paused = true;
       teardownAll();
+    };
+
+    const handlePageShow = (event) => {
+      if (disposed || isTerminal) return;
+      if (!event?.persisted && !paused) return;
+      paused = false;
+      sseErrorCount = 0;
+      transientFailures = 0;
+      usingPollingFallback = false;
+      fetchSnapshot({ isPoll: true });
     };
 
     window.addEventListener('offline', handleOffline);
     window.addEventListener('online', handleOnline);
     window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('pageshow', handlePageShow);
     window.addEventListener('beforeunload', handlePageHide);
 
     fetchSnapshot({ isPoll: false });
@@ -449,17 +513,23 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('pageshow', handlePageShow);
       window.removeEventListener('beforeunload', handlePageHide);
       teardownAll();
     };
   }, [submissionId, enabled, reloadNonce]);
 
+  const scopedSubmission =
+    submission && (!submission.submission_id || submission.submission_id === submissionId)
+      ? submission
+      : null;
+
   return {
-    submission,
-    fetchState,
+    submission: submissionId && enabled ? scopedSubmission : null,
+    fetchState: submissionId && enabled ? fetchState : 'idle',
     connectionMode: submissionId && enabled ? connectionMode : 'idle',
-    errorDetail,
-    transientNotice,
+    errorDetail: submissionId && enabled ? errorDetail : '',
+    transientNotice: submissionId && enabled ? transientNotice : '',
     retry,
   };
 }

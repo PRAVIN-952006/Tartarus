@@ -406,6 +406,108 @@ def test_sse_reconnect_recovers_missed_results_without_duplicates() -> None:
     assert live_tools == ["bitplanes"]
 
 
+def test_sse_db_check_emits_final_snapshot_and_closes_when_done_event_lost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If Redis drops the done event, periodic DB checks emit a final snapshot and close."""
+    import app.api.events as events_api
+
+    monkeypatch.setattr(events_api, "DB_TERMINAL_CHECK_INTERVAL_SECONDS", 0.05)
+
+    sub_running = _make_submission("sub-lost-done", status="running", planned_analyzers=2)
+    sub_done = _make_submission("sub-lost-done", status="completed", planned_analyzers=2)
+    t1 = _make_tool_result(sub_running.id, "exif")
+    t2 = _make_tool_result(sub_running.id, "strings")
+
+    class _TransitioningSubRepo(_FakeSubmissionRepo):
+        def __init__(self) -> None:
+            super().__init__({sub_running.id: sub_running})
+            self.calls = 0
+
+        async def get(self, submission_id: str) -> Submission | None:
+            self.calls += 1
+            if self.calls >= 3:
+                return sub_done
+            return sub_running
+
+    class _TransitioningToolRepo(_FakeToolResultRepo):
+        def __init__(self) -> None:
+            super().__init__({sub_running.id: [t1]})
+            self.calls = 0
+
+        async def list_for_submission(self, submission_id: str) -> list[ToolResult]:
+            self.calls += 1
+            if self.calls >= 2:
+                return [t1, t2]
+            return [t1]
+
+    sub_repo = _TransitioningSubRepo()
+    tool_repo = _TransitioningToolRepo()
+    pubsub = _FakePubSub()
+
+    @asynccontextmanager
+    async def silent_sub(_sid: str) -> AsyncIterator[_FakePubSub]:
+        try:
+            yield pubsub
+        finally:
+            pubsub.closed = True
+
+    _override_repos(sub_repo, tool_repo, silent_sub)
+    client = TestClient(app)
+    res = client.get(f"/api/submissions/{sub_running.id}/events")
+    assert res.status_code == 200
+    frames = _parse_sse_frames(res.text)
+    assert [f["event"] for f in frames] == ["snapshot", "snapshot", "done"]
+    assert [r["tool"] for r in frames[0]["data"]["results"]] == ["exif"]
+    assert [r["tool"] for r in frames[1]["data"]["results"]] == ["exif", "strings"]
+    assert frames[1]["data"]["status"] == "done"
+    assert frames[1]["data"]["progress"] == 100
+    assert frames[2]["data"]["status"] == "done"
+    assert pubsub.closed is True
+
+
+def test_sse_db_check_emits_final_snapshot_and_closes_when_failed_event_lost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If Redis drops the failed event, periodic DB checks emit a final snapshot and close."""
+    import app.api.events as events_api
+
+    monkeypatch.setattr(events_api, "DB_TERMINAL_CHECK_INTERVAL_SECONDS", 0.05)
+
+    sub_running = _make_submission("sub-lost-fail", status="running", planned_analyzers=2)
+    sub_failed = _make_submission("sub-lost-fail", status="failed", planned_analyzers=2)
+
+    class _FailingSubRepo(_FakeSubmissionRepo):
+        def __init__(self) -> None:
+            super().__init__({sub_running.id: sub_running})
+            self.calls = 0
+
+        async def get(self, submission_id: str) -> Submission | None:
+            self.calls += 1
+            return sub_failed if self.calls >= 3 else sub_running
+
+    sub_repo = _FailingSubRepo()
+    tool_repo = _FakeToolResultRepo({sub_running.id: []})
+    pubsub = _FakePubSub()
+
+    @asynccontextmanager
+    async def silent_sub(_sid: str) -> AsyncIterator[_FakePubSub]:
+        try:
+            yield pubsub
+        finally:
+            pubsub.closed = True
+
+    _override_repos(sub_repo, tool_repo, silent_sub)
+    client = TestClient(app)
+    res = client.get(f"/api/submissions/{sub_running.id}/events")
+    assert res.status_code == 200
+    frames = _parse_sse_frames(res.text)
+    assert [f["event"] for f in frames] == ["snapshot", "snapshot", "failed"]
+    assert frames[1]["data"]["status"] == "failed"
+    assert frames[2]["data"]["status"] == "failed"
+    assert pubsub.closed is True
+
+
 def test_twenty_concurrent_sse_streams_release_all_subscriptions() -> None:
     async def _run() -> None:
         sub = _make_submission("sub-20tabs", status="running", planned_analyzers=1)

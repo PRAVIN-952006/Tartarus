@@ -1,11 +1,262 @@
-import { describe, it } from 'node:test';
+import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import React from 'react';
 import {
+  MAX_SSE_RECONNECT_ATTEMPTS,
+  POLL_INTERVAL_MS,
+  SSE_STABILITY_RESET_MS,
   isTerminalStatus,
   mergeProgressUpdate,
   mergeSubmissionSnapshot,
   mergeToolResult,
+  useSubmission,
 } from './useSubmission.js';
+
+// ---------------------------------------------------------------------------
+// Minimal React 19 hook runner + mocked EventSource / fetch / fake timers
+// ---------------------------------------------------------------------------
+
+function createHookHarness(hookFn, initialArgs) {
+  const internals =
+    React.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+  assert.ok(internals, 'React 19 client internals must be available for hook tests');
+
+  const states = [];
+  const callbacks = [];
+  const refs = [];
+  const effects = [];
+  const cleanups = new Map();
+  let currentArgs = initialArgs;
+  let currentResult;
+  let mounted = true;
+
+  const depsChanged = (prevDeps, nextDeps) => {
+    if (!prevDeps || !nextDeps) return true;
+    if (prevDeps.length !== nextDeps.length) return true;
+    for (let i = 0; i < nextDeps.length; i += 1) {
+      if (!Object.is(prevDeps[i], nextDeps[i])) return true;
+    }
+    return false;
+  };
+
+  const render = () => {
+    if (!mounted) return currentResult;
+    let stateIdx = 0;
+    let callbackIdx = 0;
+    let refIdx = 0;
+    let effectIdx = 0;
+    const pendingEffects = [];
+
+    const prevDispatcher = internals.H;
+    internals.H = {
+      useState(initialValue) {
+        const idx = stateIdx++;
+        if (!(idx in states)) {
+          states[idx] =
+            typeof initialValue === 'function' ? initialValue() : initialValue;
+        }
+        const setState = (updater) => {
+          if (!mounted) return;
+          const prev = states[idx];
+          const next = typeof updater === 'function' ? updater(prev) : updater;
+          if (!Object.is(prev, next)) {
+            states[idx] = next;
+            render();
+          }
+        };
+        return [states[idx], setState];
+      },
+      useCallback(fn, deps) {
+        const idx = callbackIdx++;
+        const prev = callbacks[idx];
+        if (!prev || depsChanged(prev.deps, deps)) {
+          callbacks[idx] = { fn, deps };
+        }
+        return callbacks[idx].fn;
+      },
+      useRef(initialValue) {
+        const idx = refIdx++;
+        if (!(idx in refs)) {
+          refs[idx] = { current: initialValue };
+        }
+        return refs[idx];
+      },
+      useEffect(create, deps) {
+        const idx = effectIdx++;
+        const prev = effects[idx];
+        if (!prev || depsChanged(prev.deps, deps)) {
+          effects[idx] = { deps };
+          pendingEffects.push({ idx, create });
+        }
+      },
+    };
+
+    try {
+      currentResult = hookFn(...currentArgs);
+    } finally {
+      internals.H = prevDispatcher;
+    }
+
+    for (const { idx, create } of pendingEffects) {
+      const prevCleanup = cleanups.get(idx);
+      if (typeof prevCleanup === 'function') {
+        cleanups.delete(idx);
+        prevCleanup();
+      }
+      const nextCleanup = create();
+      if (typeof nextCleanup === 'function') {
+        cleanups.set(idx, nextCleanup);
+      }
+    }
+
+    return currentResult;
+  };
+
+  render();
+
+  return {
+    get current() {
+      return currentResult;
+    },
+    rerender(...nextArgs) {
+      currentArgs = nextArgs;
+      return render();
+    },
+    unmount() {
+      mounted = false;
+      for (const cleanup of cleanups.values()) {
+        cleanup();
+      }
+      cleanups.clear();
+    },
+  };
+}
+
+function createFakeEnvironment() {
+  let nowMs = 0;
+  let nextTimerId = 1;
+  const timers = new Map();
+  const windowListeners = new Map();
+  const eventSources = [];
+
+  class MockEventSource {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1; // OPEN
+      this.closed = false;
+      this.listeners = new Map();
+      this.onerror = null;
+      eventSources.push(this);
+    }
+
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) {
+        this.listeners.set(type, new Set());
+      }
+      this.listeners.get(type).add(fn);
+    }
+
+    removeEventListener(type, fn) {
+      this.listeners.get(type)?.delete(fn);
+    }
+
+    emit(type, payload) {
+      if (this.closed) return;
+      const event =
+        payload === undefined
+          ? { type }
+          : { type, data: typeof payload === 'string' ? payload : JSON.stringify(payload) };
+      for (const fn of this.listeners.get(type) || []) {
+        fn(event);
+      }
+    }
+
+    triggerError({ readyState = 0 } = {}) {
+      if (this.closed) return;
+      this.readyState = readyState;
+      if (typeof this.onerror === 'function') {
+        this.onerror({ type: 'error' });
+      }
+    }
+
+    close() {
+      this.closed = true;
+      this.readyState = 2; // CLOSED
+    }
+  }
+
+  const fakeWindow = {
+    EventSource: MockEventSource,
+    addEventListener(type, fn) {
+      if (!windowListeners.has(type)) {
+        windowListeners.set(type, new Set());
+      }
+      windowListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      windowListeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(event) {
+      for (const fn of windowListeners.get(event.type) || []) {
+        fn(event);
+      }
+    },
+    setTimeout(fn, delayMs = 0) {
+      const id = nextTimerId++;
+      timers.set(id, { id, fn, runAt: nowMs + Math.max(0, delayMs) });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
+  };
+
+  const advanceTimersByTime = async (ms) => {
+    const target = nowMs + ms;
+    while (true) {
+      let next = null;
+      for (const entry of timers.values()) {
+        if (entry.runAt <= target && (!next || entry.runAt < next.runAt)) {
+          next = entry;
+        }
+      }
+      if (!next) break;
+      timers.delete(next.id);
+      nowMs = next.runAt;
+      next.fn();
+      await flushMicrotasks();
+    }
+    nowMs = target;
+  };
+
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i += 1) {
+      await Promise.resolve();
+    }
+  };
+
+  return {
+    fakeWindow,
+    eventSources,
+    timers,
+    advanceTimersByTime,
+    flushMicrotasks,
+  };
+}
+
+function makeJsonResponse(body, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    async json() {
+      return body;
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Pure reducer unit tests
+// ---------------------------------------------------------------------------
 
 describe('useSubmission state reducers', () => {
   it('identifies terminal statuses accurately', () => {
@@ -78,7 +329,6 @@ describe('useSubmission state reducers', () => {
       results: [{ tool: 'exif', status: 'ok', summary: 'EXIF', duration_ms: 10 }],
     };
 
-    // Snapshot after reconnect includes exif (already seen) + strings (missed while offline)
     const recovered = mergeSubmissionSnapshot(beforeDrop, {
       submission_id: 'sub-2',
       status: 'running',
@@ -97,6 +347,33 @@ describe('useSubmission state reducers', () => {
     );
     assert.equal(recovered.completed_tools, 2);
     assert.equal(recovered.progress, 66);
+  });
+
+  it('never carries results across different submission IDs when B starts empty', () => {
+    const subA = {
+      submission_id: 'sub-A',
+      status: 'done',
+      progress: 100,
+      completed_tools: 2,
+      total_tools: 2,
+      results: [
+        { tool: 'exif', status: 'ok', summary: 'A EXIF', duration_ms: 10 },
+        { tool: 'strings', status: 'ok', summary: 'A Strings', duration_ms: 12 },
+      ],
+    };
+
+    const subB = mergeSubmissionSnapshot(subA, {
+      submission_id: 'sub-B',
+      status: 'queued',
+      progress: 0,
+      completed_tools: 0,
+      total_tools: 3,
+      results: [],
+    });
+
+    assert.equal(subB.submission_id, 'sub-B');
+    assert.deepEqual(subB.results, []);
+    assert.equal(subB.completed_tools, 0);
   });
 
   it('preserves collected results on done/failed and clears on expired', () => {
@@ -132,5 +409,298 @@ describe('useSubmission state reducers', () => {
     });
     assert.equal(expired.status, 'expired');
     assert.equal(expired.results.length, 0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Real hook lifecycle tests (EventSource + timers + submission switching + BFCache)
+// ---------------------------------------------------------------------------
+
+describe('useSubmission hook lifecycle', () => {
+  let env;
+  let originalWindow;
+  let originalFetch;
+
+  beforeEach(() => {
+    env = createFakeEnvironment();
+    originalWindow = globalThis.window;
+    originalFetch = globalThis.fetch;
+    globalThis.window = env.fakeWindow;
+  });
+
+  afterEach(() => {
+    globalThis.window = originalWindow;
+    globalThis.fetch = originalFetch;
+  });
+
+  it('isolates state when switching from submission A to B where B starts with no results', async () => {
+    const responses = {
+      '/api/submissions/sub-A': {
+        submission_id: 'sub-A',
+        status: 'running',
+        progress: 50,
+        completed_tools: 1,
+        total_tools: 2,
+        results: [{ tool: 'exif', status: 'ok', summary: 'EXIF A', duration_ms: 11 }],
+      },
+      '/api/submissions/sub-B': {
+        submission_id: 'sub-B',
+        status: 'queued',
+        progress: 0,
+        completed_tools: 0,
+        total_tools: 2,
+        results: [],
+      },
+    };
+
+    globalThis.fetch = async (url) => makeJsonResponse(responses[url]);
+
+    const harness = createHookHarness(useSubmission, ['sub-A']);
+    await env.flushMicrotasks();
+
+    assert.equal(harness.current.submission?.submission_id, 'sub-A');
+    assert.deepEqual(
+      harness.current.submission?.results.map((r) => r.tool),
+      ['exif'],
+    );
+    assert.equal(env.eventSources.length, 1);
+    const sourceA = env.eventSources[0];
+
+    // Switch to submission B (starts with empty results).
+    harness.rerender('sub-B');
+    // Immediately after switching, A's cards must never appear under B.
+    assert.equal(harness.current.submission, null);
+    assert.equal(sourceA.closed, true);
+
+    await env.flushMicrotasks();
+
+    assert.equal(harness.current.submission?.submission_id, 'sub-B');
+    assert.deepEqual(harness.current.submission?.results, []);
+    assert.equal(harness.current.submission?.completed_tools, 0);
+    assert.equal(env.eventSources.length, 2);
+    assert.match(env.eventSources[1].url, /\/api\/submissions\/sub-B\/events$/);
+
+    harness.unmount();
+  });
+
+  it('falls back to 2s polling when a flaky stream delivers snapshots then repeatedly disconnects', async () => {
+    let fetchCount = 0;
+    globalThis.fetch = async () => {
+      fetchCount += 1;
+      return makeJsonResponse({
+        submission_id: 'sub-flaky',
+        status: 'running',
+        progress: fetchCount >= 3 ? 66 : 33,
+        completed_tools: fetchCount >= 3 ? 2 : 1,
+        total_tools: 3,
+        results:
+          fetchCount >= 3
+            ? [
+                { tool: 'exif', status: 'ok', summary: 'EXIF', duration_ms: 10 },
+                { tool: 'strings', status: 'ok', summary: 'Strings', duration_ms: 20 },
+              ]
+            : [{ tool: 'exif', status: 'ok', summary: 'EXIF', duration_ms: 10 }],
+      });
+    };
+
+    const harness = createHookHarness(useSubmission, ['sub-flaky']);
+    await env.flushMicrotasks();
+
+    assert.equal(fetchCount, 1);
+    assert.equal(harness.current.connectionMode, 'sse');
+    const source = env.eventSources[0];
+
+    const snapshotPayload = {
+      submission_id: 'sub-flaky',
+      status: 'running',
+      progress: 33,
+      completed_tools: 1,
+      total_tools: 3,
+      results: [{ tool: 'exif', status: 'ok', summary: 'EXIF', duration_ms: 10 }],
+    };
+
+    // Repeated snapshot + quick disconnect must NOT reset sseErrorCount.
+    for (let attempt = 1; attempt <= MAX_SSE_RECONNECT_ATTEMPTS; attempt += 1) {
+      source.emit('snapshot', snapshotPayload);
+      source.triggerError({ readyState: 0 });
+      assert.equal(harness.current.connectionMode, 'reconnecting');
+      assert.equal(source.closed, false);
+    }
+
+    // Next snapshot + disconnect exceeds MAX_SSE_RECONNECT_ATTEMPTS -> switches to 2s polling.
+    source.emit('snapshot', snapshotPayload);
+    source.triggerError({ readyState: 0 });
+    await env.flushMicrotasks();
+
+    assert.equal(source.closed, true);
+    assert.equal(harness.current.connectionMode, 'polling');
+    assert.equal(fetchCount, 2);
+
+    // Advancing fake timer by POLL_INTERVAL_MS triggers the next poll.
+    await env.advanceTimersByTime(POLL_INTERVAL_MS);
+    assert.equal(fetchCount, 3);
+    assert.deepEqual(
+      harness.current.submission?.results.map((r) => r.tool),
+      ['exif', 'strings'],
+    );
+
+    harness.unmount();
+  });
+
+  it('resets SSE error count after a live update or sustained connection stability', async () => {
+    globalThis.fetch = async () =>
+      makeJsonResponse({
+        submission_id: 'sub-stable',
+        status: 'running',
+        progress: 0,
+        completed_tools: 0,
+        total_tools: 3,
+        results: [],
+      });
+
+    const harness = createHookHarness(useSubmission, ['sub-stable']);
+    await env.flushMicrotasks();
+
+    const source = env.eventSources[0];
+
+    // 2 errors reach the reconnect threshold without triggering polling yet.
+    source.triggerError({ readyState: 0 });
+    source.triggerError({ readyState: 0 });
+    assert.equal(harness.current.connectionMode, 'reconnecting');
+
+    // A genuine live update resets sseErrorCount.
+    source.emit('tool_finished', {
+      submission_id: 'sub-stable',
+      status: 'running',
+      progress: 33,
+      completed_tools: 1,
+      total_tools: 3,
+      result: { tool: 'exif', status: 'ok', summary: 'EXIF', duration_ms: 15 },
+    });
+    assert.equal(harness.current.connectionMode, 'sse');
+
+    // 2 more errors should still reconnect (not immediately fall back to polling).
+    source.triggerError({ readyState: 0 });
+    source.triggerError({ readyState: 0 });
+    assert.equal(harness.current.connectionMode, 'reconnecting');
+
+    // Snapshot + sustained stability window resets sseErrorCount as well.
+    source.emit('snapshot', {
+      submission_id: 'sub-stable',
+      status: 'running',
+      progress: 33,
+      completed_tools: 1,
+      total_tools: 3,
+      results: [{ tool: 'exif', status: 'ok', summary: 'EXIF', duration_ms: 15 }],
+    });
+    await env.advanceTimersByTime(SSE_STABILITY_RESET_MS);
+
+    source.triggerError({ readyState: 0 });
+    assert.equal(harness.current.connectionMode, 'reconnecting');
+    assert.equal(source.closed, false);
+
+    harness.unmount();
+  });
+
+  it('closes EventSource and clears timers upon terminal event', async () => {
+    let fetchCount = 0;
+    globalThis.fetch = async () => {
+      fetchCount += 1;
+      return makeJsonResponse({
+        submission_id: 'sub-done',
+        status: 'running',
+        progress: 50,
+        completed_tools: 1,
+        total_tools: 2,
+        results: [{ tool: 'exif', status: 'ok', summary: 'EXIF', duration_ms: 10 }],
+      });
+    };
+
+    const harness = createHookHarness(useSubmission, ['sub-done']);
+    await env.flushMicrotasks();
+
+    const source = env.eventSources[0];
+    source.emit('done', {
+      submission_id: 'sub-done',
+      status: 'done',
+      progress: 100,
+      completed_tools: 2,
+      total_tools: 2,
+    });
+
+    assert.equal(source.closed, true);
+    assert.equal(harness.current.connectionMode, 'closed');
+    assert.equal(harness.current.submission?.status, 'done');
+    assert.equal(env.timers.size, 0);
+
+    await env.advanceTimersByTime(POLL_INTERVAL_MS * 3);
+    assert.equal(fetchCount, 1);
+
+    harness.unmount();
+  });
+
+  it('pauses on pagehide and restores sync on persisted pageshow only for unfinished submissions', async () => {
+    let fetchCount = 0;
+    let currentStatus = 'running';
+
+    globalThis.fetch = async () => {
+      fetchCount += 1;
+      return makeJsonResponse({
+        submission_id: 'sub-bfcache',
+        status: currentStatus,
+        progress: currentStatus === 'done' ? 100 : 33,
+        completed_tools: currentStatus === 'done' ? 2 : 1,
+        total_tools: 2,
+        results:
+          currentStatus === 'done'
+            ? [
+                { tool: 'exif', status: 'ok', summary: 'EXIF', duration_ms: 10 },
+                { tool: 'strings', status: 'ok', summary: 'Strings', duration_ms: 15 },
+              ]
+            : [{ tool: 'exif', status: 'ok', summary: 'EXIF', duration_ms: 10 }],
+      });
+    };
+
+    const harness = createHookHarness(useSubmission, ['sub-bfcache']);
+    await env.flushMicrotasks();
+
+    assert.equal(env.eventSources.length, 1);
+    const firstSource = env.eventSources[0];
+    assert.equal(firstSource.closed, false);
+
+    // Navigate away into BFCache -> closes active SSE and timers without permanently disposing.
+    env.fakeWindow.dispatchEvent({ type: 'pagehide', persisted: true });
+    assert.equal(firstSource.closed, true);
+    assert.equal(env.timers.size, 0);
+
+    // Restore page from BFCache while submission is still unfinished -> resyncs and opens new SSE.
+    env.fakeWindow.dispatchEvent({ type: 'pageshow', persisted: true });
+    await env.flushMicrotasks();
+
+    assert.equal(fetchCount, 2);
+    assert.equal(env.eventSources.length, 2);
+    const secondSource = env.eventSources[1];
+    assert.equal(secondSource.closed, false);
+    assert.equal(harness.current.connectionMode, 'sse');
+
+    // Finish submission, then hide and restore again -> must NOT reconnect or re-fetch.
+    currentStatus = 'done';
+    secondSource.emit('done', {
+      submission_id: 'sub-bfcache',
+      status: 'done',
+      progress: 100,
+      completed_tools: 2,
+      total_tools: 2,
+    });
+    assert.equal(secondSource.closed, true);
+
+    env.fakeWindow.dispatchEvent({ type: 'pagehide', persisted: true });
+    env.fakeWindow.dispatchEvent({ type: 'pageshow', persisted: true });
+    await env.flushMicrotasks();
+
+    assert.equal(fetchCount, 2);
+    assert.equal(env.eventSources.length, 2);
+
+    harness.unmount();
   });
 });

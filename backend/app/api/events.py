@@ -31,8 +31,14 @@ router = APIRouter(tags=["events"])
 SSE_RETRY_MS = 2000
 PUBSUB_POLL_TIMEOUT_SECONDS = 0.5
 KEEPALIVE_INTERVAL_SECONDS = 15.0
+DB_TERMINAL_CHECK_INTERVAL_SECONDS = 5.0
 
 EventSubscriberFactory = Callable[[str], AbstractAsyncContextManager[Any]]
+
+
+def _is_terminal_submission_status(status: str) -> bool:
+    normalized = "done" if status == "completed" else status
+    return normalized in TERMINAL_EVENT_TYPES
 
 
 def get_event_subscriber() -> EventSubscriberFactory:
@@ -156,6 +162,7 @@ async def stream_submission_events(
                     return
 
                 last_activity = monotonic()
+                last_db_check = last_activity
 
                 while True:
                     if await request.is_disconnected():
@@ -178,6 +185,56 @@ async def stream_submission_events(
 
                     if raw_msg is None:
                         now = monotonic()
+                        if now - last_db_check >= DB_TERMINAL_CHECK_INTERVAL_SECONDS:
+                            last_db_check = now
+                            latest = await submissions.get(submission_id)
+                            if latest is None:
+                                break
+                            if _is_expired(latest.status, latest.expires_at):
+                                seq += 1
+                                yield format_sse(
+                                    "expired",
+                                    {
+                                        "submission_id": latest.id,
+                                        "status": "expired",
+                                        "progress": 0,
+                                        "completed_tools": 0,
+                                        "total_tools": 0,
+                                    },
+                                    event_id=f"{submission_id}:expired:{seq}",
+                                )
+                                break
+                            if _is_terminal_submission_status(latest.status):
+                                latest_results = await tools.list_for_submission(
+                                    submission_id
+                                )
+                                latest_snapshot = build_snapshot_payload(
+                                    latest, latest_results
+                                )
+                                seq += 1
+                                yield format_sse(
+                                    "snapshot",
+                                    latest_snapshot,
+                                    event_id=f"{submission_id}:snapshot:{seq}",
+                                )
+                                seq += 1
+                                yield format_sse(
+                                    latest_snapshot["status"],
+                                    {
+                                        "submission_id": latest_snapshot[
+                                            "submission_id"
+                                        ],
+                                        "status": latest_snapshot["status"],
+                                        "progress": latest_snapshot["progress"],
+                                        "completed_tools": latest_snapshot[
+                                            "completed_tools"
+                                        ],
+                                        "total_tools": latest_snapshot["total_tools"],
+                                    },
+                                    event_id=f"{submission_id}:{latest_snapshot['status']}:{seq}",
+                                )
+                                break
+
                         if now - last_activity >= KEEPALIVE_INTERVAL_SECONDS:
                             last_activity = now
                             yield ": keepalive\n\n"
