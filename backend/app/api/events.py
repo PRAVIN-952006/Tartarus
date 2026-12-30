@@ -1,0 +1,243 @@
+"""Server-Sent Events (SSE) endpoint for live submission progress and tool results."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager
+from datetime import UTC, datetime
+from time import monotonic
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import StreamingResponse
+from redis.exceptions import RedisError
+
+from app.api.deps import get_submission_repository, get_tool_result_repository
+from app.db.repository import SubmissionRepository, ToolResultRepository
+from app.services.events import (
+    TERMINAL_EVENT_TYPES,
+    build_snapshot_payload,
+    format_sse,
+    subscribe_submission_events,
+)
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(tags=["events"])
+
+SSE_RETRY_MS = 2000
+PUBSUB_POLL_TIMEOUT_SECONDS = 0.5
+KEEPALIVE_INTERVAL_SECONDS = 15.0
+
+EventSubscriberFactory = Callable[[str], AbstractAsyncContextManager[Any]]
+
+
+def get_event_subscriber() -> EventSubscriberFactory:
+    """Return the async context manager factory used to subscribe to submission events."""
+    return subscribe_submission_events
+
+
+def _is_expired(status: str, expires_at: datetime) -> bool:
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=UTC)
+    return status == "expired" or expires_at <= datetime.now(UTC)
+
+
+def _parse_pubsub_message(raw_message: Any) -> tuple[str, dict[str, Any]] | None:
+    """Extract (event_name, data_dict) from a Redis Pub/Sub message."""
+    if not isinstance(raw_message, dict):
+        return None
+    if raw_message.get("type") not in {"message", None}:
+        return None
+    raw_data = raw_message.get("data")
+    if isinstance(raw_data, (bytes, bytearray)):
+        raw_data = raw_data.decode("utf-8", errors="replace")
+    if isinstance(raw_data, str):
+        try:
+            parsed = json.loads(raw_data)
+        except json.JSONDecodeError:
+            return None
+    elif isinstance(raw_data, dict):
+        parsed = raw_data
+    else:
+        return None
+
+    if not isinstance(parsed, dict):
+        return None
+    event_name = parsed.get("event")
+    payload = parsed.get("data")
+    if not isinstance(event_name, str) or not isinstance(payload, dict):
+        return None
+    return event_name, payload
+
+
+@router.get("/submissions/{submission_id}/events")
+async def stream_submission_events(
+    submission_id: str,
+    request: Request,
+    submissions: Annotated[SubmissionRepository, Depends(get_submission_repository)],
+    tools: Annotated[ToolResultRepository, Depends(get_tool_result_repository)],
+    subscriber_factory: Annotated[
+        EventSubscriberFactory, Depends(get_event_subscriber)
+    ],
+) -> StreamingResponse:
+    """Stream live submission progress and tool-finished events over SSE."""
+    initial_submission = await submissions.get(submission_id)
+    if initial_submission is None:
+        raise HTTPException(status_code=404, detail="Submission not found")
+
+    if _is_expired(initial_submission.status, initial_submission.expires_at):
+        async def expired_stream() -> AsyncIterator[str]:
+            yield format_sse(
+                "expired",
+                {
+                    "submission_id": initial_submission.id,
+                    "status": "expired",
+                    "progress": 0,
+                    "completed_tools": 0,
+                    "total_tools": 0,
+                },
+                event_id=f"{initial_submission.id}:expired",
+            )
+
+        return StreamingResponse(
+            expired_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    async def event_generator() -> AsyncIterator[str]:
+        sent_tools: set[str] = set()
+        seq = 0
+
+        try:
+            async with subscriber_factory(submission_id) as pubsub:
+                # Read DB snapshot AFTER subscribing so no event can be missed
+                # in the window between the snapshot query and Redis SUBSCRIBE.
+                current = await submissions.get(submission_id)
+                if current is None:
+                    return
+                results = await tools.list_for_submission(submission_id)
+                snapshot = build_snapshot_payload(current, results)
+
+                for item in snapshot["results"]:
+                    tool_name = item.get("tool")
+                    if isinstance(tool_name, str):
+                        sent_tools.add(tool_name)
+
+                seq += 1
+                yield format_sse(
+                    "snapshot",
+                    snapshot,
+                    event_id=f"{submission_id}:snapshot:{seq}",
+                    retry_ms=SSE_RETRY_MS,
+                )
+
+                if snapshot["status"] in TERMINAL_EVENT_TYPES:
+                    seq += 1
+                    yield format_sse(
+                        snapshot["status"],
+                        {
+                            "submission_id": snapshot["submission_id"],
+                            "status": snapshot["status"],
+                            "progress": snapshot["progress"],
+                            "completed_tools": snapshot["completed_tools"],
+                            "total_tools": snapshot["total_tools"],
+                        },
+                        event_id=f"{submission_id}:{snapshot['status']}:{seq}",
+                    )
+                    return
+
+                last_activity = monotonic()
+
+                while True:
+                    if await request.is_disconnected():
+                        break
+
+                    try:
+                        raw_msg = await pubsub.get_message(
+                            ignore_subscribe_messages=True,
+                            timeout=PUBSUB_POLL_TIMEOUT_SECONDS,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except (RedisError, OSError) as exc:
+                        logger.warning(
+                            "Redis Pub/Sub read failed for submission %s: %s",
+                            submission_id,
+                            exc,
+                        )
+                        break
+
+                    if raw_msg is None:
+                        now = monotonic()
+                        if now - last_activity >= KEEPALIVE_INTERVAL_SECONDS:
+                            last_activity = now
+                            yield ": keepalive\n\n"
+                        continue
+
+                    parsed = _parse_pubsub_message(raw_msg)
+                    if parsed is None:
+                        continue
+
+                    event_name, payload = parsed
+                    if payload.get("submission_id") not in {None, submission_id}:
+                        continue
+
+                    if event_name == "tool_finished":
+                        result_obj = payload.get("result")
+                        tool_name = (
+                            result_obj.get("tool")
+                            if isinstance(result_obj, dict)
+                            else None
+                        )
+                        if isinstance(tool_name, str):
+                            if tool_name in sent_tools:
+                                continue
+                            sent_tools.add(tool_name)
+
+                    seq += 1
+                    last_activity = monotonic()
+                    yield format_sse(
+                        event_name,
+                        payload,
+                        event_id=f"{submission_id}:{event_name}:{seq}",
+                    )
+
+                    if event_name in TERMINAL_EVENT_TYPES:
+                        break
+        except asyncio.CancelledError:
+            raise
+        except (RedisError, OSError) as exc:
+            logger.warning(
+                "Could not open Redis Pub/Sub stream for submission %s: %s",
+                submission_id,
+                exc,
+            )
+            current = await submissions.get(submission_id)
+            if current is not None:
+                results = await tools.list_for_submission(submission_id)
+                snapshot = build_snapshot_payload(current, results)
+                yield format_sse(
+                    "snapshot",
+                    snapshot,
+                    event_id=f"{submission_id}:snapshot:fallback",
+                    retry_ms=SSE_RETRY_MS,
+                )
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
