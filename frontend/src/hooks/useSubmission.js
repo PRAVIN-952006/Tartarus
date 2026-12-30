@@ -192,6 +192,7 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
     }
 
     let disposed = false;
+    let isTerminal = false;
     let eventSource = null;
     let pollTimer = null;
     let activeController = null;
@@ -286,6 +287,7 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
         setFetchState('loaded');
         setConnectionMode(isTerminalStatus(payload.status) ? 'closed' : 'sse');
         if (isTerminalStatus(payload.status)) {
+          isTerminal = true;
           teardownAll();
         }
       });
@@ -314,6 +316,7 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
 
       const handleTerminalEvent = (event) => {
         if (disposed) return;
+        isTerminal = true;
         const payload = parseEventData(event);
         if (payload) {
           setSubmission((prev) => mergeProgressUpdate(prev, payload));
@@ -396,6 +399,7 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
         setFetchState('loaded');
 
         if (isTerminalStatus(data?.status)) {
+          isTerminal = true;
           setTransientNotice('');
           setConnectionMode('closed');
           teardownAll();
@@ -413,11 +417,28 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
       }
     }
 
+    const handleOffline = () => {
+      if (disposed || isTerminal) return;
+      teardownAll();
+      setConnectionMode('reconnecting');
+      setTransientNotice('Network offline — waiting to reconnect…');
+    };
+
+    const handleOnline = () => {
+      if (disposed || isTerminal) return;
+      sseErrorCount = 0;
+      transientFailures = 0;
+      setTransientNotice('Back online — syncing missed results…');
+      fetchSnapshot({ isPoll: true });
+    };
+
     const handlePageHide = () => {
       disposed = true;
       teardownAll();
     };
 
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('online', handleOnline);
     window.addEventListener('pagehide', handlePageHide);
     window.addEventListener('beforeunload', handlePageHide);
 
@@ -425,6 +446,8 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
 
     return () => {
       disposed = true;
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('online', handleOnline);
       window.removeEventListener('pagehide', handlePageHide);
       window.removeEventListener('beforeunload', handlePageHide);
       teardownAll();
