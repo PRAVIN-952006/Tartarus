@@ -633,6 +633,205 @@ def test_sse_recovers_dropped_tool_finished_via_final_snapshot_before_failed() -
     assert pubsub.closed is True
 
 
+def test_sse_emits_only_expired_when_submission_expires_before_initial_snapshot() -> None:
+    """If a submission expires between initial lookup and post-subscribe snapshot, only expired is sent."""
+    sub_running = _make_submission("sub-exp-race", status="running", planned_analyzers=2)
+    sub_expired = _make_submission(
+        "sub-exp-race",
+        status="running",
+        planned_analyzers=2,
+        expires_delta=timedelta(minutes=-1),
+    )
+    t1 = _make_tool_result(sub_running.id, "exif")
+
+    class _ExpiringSubRepo(_FakeSubmissionRepo):
+        def __init__(self) -> None:
+            super().__init__({sub_running.id: sub_running})
+            self.calls = 0
+
+        async def get(self, submission_id: str) -> Submission | None:
+            self.calls += 1
+            return sub_running if self.calls == 1 else sub_expired
+
+    sub_repo = _ExpiringSubRepo()
+    tool_repo = _FakeToolResultRepo({sub_running.id: [t1]})
+    pubsub = _FakePubSub()
+
+    @asynccontextmanager
+    async def tracked_sub(_sid: str) -> AsyncIterator[_FakePubSub]:
+        try:
+            yield pubsub
+        finally:
+            pubsub.closed = True
+
+    _override_repos(sub_repo, tool_repo, tracked_sub)
+    client = TestClient(app)
+    res = client.get(f"/api/submissions/{sub_running.id}/events")
+    assert res.status_code == 200
+    frames = _parse_sse_frames(res.text)
+    assert [f["event"] for f in frames] == ["expired"]
+    assert frames[0]["data"]["status"] == "expired"
+    assert frames[0]["data"]["completed_tools"] == 0
+    assert frames[0]["data"]["total_tools"] == 0
+    assert pubsub.closed is True
+
+
+def test_sse_emits_only_expired_on_redis_fallback_when_submission_expired() -> None:
+    """If Redis fails and the submission expired before the fallback lookup, only expired is sent."""
+    sub_running = _make_submission("sub-exp-fallback", status="running", planned_analyzers=2)
+    sub_expired = _make_submission(
+        "sub-exp-fallback",
+        status="expired",
+        planned_analyzers=2,
+        expires_delta=timedelta(minutes=-1),
+    )
+    t1 = _make_tool_result(sub_running.id, "exif")
+
+    class _ExpiringSubRepo(_FakeSubmissionRepo):
+        def __init__(self) -> None:
+            super().__init__({sub_running.id: sub_running})
+            self.calls = 0
+
+        async def get(self, submission_id: str) -> Submission | None:
+            self.calls += 1
+            return sub_running if self.calls == 1 else sub_expired
+
+    sub_repo = _ExpiringSubRepo()
+    tool_repo = _FakeToolResultRepo({sub_running.id: [t1]})
+
+    @asynccontextmanager
+    async def failing_sub(_sid: str) -> AsyncIterator[_FakePubSub]:
+        raise RedisError("redis connection failed")
+        yield _FakePubSub()  # pragma: no cover
+
+    _override_repos(sub_repo, tool_repo, failing_sub)
+    client = TestClient(app)
+    res = client.get(f"/api/submissions/{sub_running.id}/events")
+    assert res.status_code == 200
+    frames = _parse_sse_frames(res.text)
+    assert [f["event"] for f in frames] == ["expired"]
+    assert frames[0]["data"]["status"] == "expired"
+    assert frames[0]["data"]["completed_tools"] == 0
+    assert frames[0]["data"]["total_tools"] == 0
+
+
+def test_sse_allows_changed_tool_result_on_retry_while_filtering_identical_duplicates() -> None:
+    """Retried analyzer results (error -> ok) stream live before done while identical duplicates are suppressed."""
+    sub_running = _make_submission("sub-retry", status="running", planned_analyzers=2)
+    sub_done = _make_submission("sub-retry", status="completed", planned_analyzers=2)
+    failed_exif = ToolResult(
+        submission_id=sub_running.id,
+        tool="exif",
+        status="error",
+        summary="exif timed out",
+        output={"error": "timeout"},
+        duration_ms=5000,
+    )
+    ok_exif = ToolResult(
+        submission_id=sub_running.id,
+        tool="exif",
+        status="ok",
+        summary="exif succeeded on retry",
+        output={"ok": "exif"},
+        duration_ms=35,
+    )
+
+    class _SeqSubRepo(_FakeSubmissionRepo):
+        def __init__(self) -> None:
+            super().__init__({sub_running.id: sub_running})
+            self.calls = 0
+
+        async def get(self, submission_id: str) -> Submission | None:
+            self.calls += 1
+            return sub_done if self.calls >= 3 else sub_running
+
+    class _SeqToolRepo(_FakeToolResultRepo):
+        def __init__(self) -> None:
+            super().__init__({sub_running.id: [failed_exif]})
+            self.calls = 0
+
+        async def list_for_submission(self, submission_id: str) -> list[ToolResult]:
+            self.calls += 1
+            return [ok_exif] if self.calls >= 2 else [failed_exif]
+
+    sub_repo = _SeqSubRepo()
+    tool_repo = _SeqToolRepo()
+    pubsub = _FakePubSub()
+
+    # 1. Identical duplicate of the initial failed result -> must be suppressed.
+    pubsub.push(
+        "tool_finished",
+        {
+            "submission_id": sub_running.id,
+            "status": "running",
+            "progress": 50,
+            "completed_tools": 1,
+            "total_tools": 2,
+            "result": failed_exif.model_dump(mode="json"),
+        },
+    )
+    # 2. Retry succeeds with changed result -> must pass through before done.
+    pubsub.push(
+        "tool_finished",
+        {
+            "submission_id": sub_running.id,
+            "status": "running",
+            "progress": 50,
+            "completed_tools": 1,
+            "total_tools": 2,
+            "result": ok_exif.model_dump(mode="json"),
+        },
+    )
+    # 3. Identical duplicate of the updated ok result -> must be suppressed.
+    pubsub.push(
+        "tool_finished",
+        {
+            "submission_id": sub_running.id,
+            "status": "running",
+            "progress": 50,
+            "completed_tools": 1,
+            "total_tools": 2,
+            "result": ok_exif.model_dump(mode="json"),
+        },
+    )
+    pubsub.push(
+        "done",
+        {
+            "submission_id": sub_running.id,
+            "status": "done",
+            "progress": 100,
+            "completed_tools": 1,
+            "total_tools": 2,
+        },
+    )
+
+    @asynccontextmanager
+    async def retry_sub(_sid: str) -> AsyncIterator[_FakePubSub]:
+        try:
+            yield pubsub
+        finally:
+            pubsub.closed = True
+
+    _override_repos(sub_repo, tool_repo, retry_sub)
+    client = TestClient(app)
+    res = client.get(f"/api/submissions/{sub_running.id}/events")
+    assert res.status_code == 200
+    frames = _parse_sse_frames(res.text)
+    assert [f["event"] for f in frames] == [
+        "snapshot",
+        "tool_finished",
+        "snapshot",
+        "done",
+    ]
+    assert frames[0]["data"]["results"][0]["status"] == "error"
+    assert frames[1]["data"]["result"]["tool"] == "exif"
+    assert frames[1]["data"]["result"]["status"] == "ok"
+    assert frames[1]["data"]["result"]["summary"] == "exif succeeded on retry"
+    assert frames[2]["data"]["results"][0]["status"] == "ok"
+    assert frames[3]["data"]["status"] == "done"
+    assert pubsub.closed is True
+
+
 def test_twenty_concurrent_sse_streams_release_all_subscriptions() -> None:
     async def _run() -> None:
         sub = _make_submission("sub-20tabs", status="running", planned_analyzers=1)

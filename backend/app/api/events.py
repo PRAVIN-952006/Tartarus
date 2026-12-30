@@ -52,6 +52,21 @@ def _is_expired(status: str, expires_at: datetime) -> bool:
     return status == "expired" or expires_at <= datetime.now(UTC)
 
 
+def _expired_payload(submission_id: str) -> dict[str, Any]:
+    return {
+        "submission_id": submission_id,
+        "status": "expired",
+        "progress": 0,
+        "completed_tools": 0,
+        "total_tools": 0,
+    }
+
+
+def _tool_result_fingerprint(result: dict[str, Any]) -> str:
+    """Return a canonical fingerprint for a tool result so identical duplicates are filtered while updates pass through."""
+    return json.dumps(result, sort_keys=True, separators=(",", ":"), default=str)
+
+
 def _parse_pubsub_message(raw_message: Any) -> tuple[str, dict[str, Any]] | None:
     """Extract (event_name, data_dict) from a Redis Pub/Sub message."""
     if not isinstance(raw_message, dict):
@@ -120,7 +135,7 @@ async def stream_submission_events(
         )
 
     async def event_generator() -> AsyncIterator[str]:
-        sent_tools: set[str] = set()
+        sent_tools: dict[str, str] = {}
         seq = 0
 
         try:
@@ -130,13 +145,22 @@ async def stream_submission_events(
                 current = await submissions.get(submission_id)
                 if current is None:
                     return
+                if _is_expired(current.status, current.expires_at):
+                    seq += 1
+                    yield format_sse(
+                        "expired",
+                        _expired_payload(current.id),
+                        event_id=f"{submission_id}:expired:{seq}",
+                    )
+                    return
                 results = await tools.list_for_submission(submission_id)
                 snapshot = build_snapshot_payload(current, results)
 
                 for item in snapshot["results"]:
-                    tool_name = item.get("tool")
-                    if isinstance(tool_name, str):
-                        sent_tools.add(tool_name)
+                    if isinstance(item, dict):
+                        tool_name = item.get("tool")
+                        if isinstance(tool_name, str):
+                            sent_tools[tool_name] = _tool_result_fingerprint(item)
 
                 seq += 1
                 yield format_sse(
@@ -255,10 +279,11 @@ async def stream_submission_events(
                             if isinstance(result_obj, dict)
                             else None
                         )
-                        if isinstance(tool_name, str):
-                            if tool_name in sent_tools:
+                        if isinstance(tool_name, str) and isinstance(result_obj, dict):
+                            fingerprint = _tool_result_fingerprint(result_obj)
+                            if sent_tools.get(tool_name) == fingerprint:
                                 continue
-                            sent_tools.add(tool_name)
+                            sent_tools[tool_name] = fingerprint
 
                     if event_name in {"done", "failed"}:
                         latest = await submissions.get(submission_id)
@@ -310,6 +335,13 @@ async def stream_submission_events(
             )
             current = await submissions.get(submission_id)
             if current is not None:
+                if _is_expired(current.status, current.expires_at):
+                    yield format_sse(
+                        "expired",
+                        _expired_payload(current.id),
+                        event_id=f"{submission_id}:expired:fallback",
+                    )
+                    return
                 results = await tools.list_for_submission(submission_id)
                 snapshot = build_snapshot_payload(current, results)
                 yield format_sse(
