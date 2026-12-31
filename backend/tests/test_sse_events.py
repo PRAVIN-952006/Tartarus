@@ -854,26 +854,30 @@ def test_sse_allows_changed_tool_result_on_retry_while_filtering_identical_dupli
     assert pubsub.closed is True
 
 
-def test_sse_emits_expired_on_live_event_after_expiry_without_idle_poll() -> None:
-    """Active stream checks expires_at before forwarding live events even with zero idle polls."""
-    sub = _make_submission(
-        "sub-active-exp",
-        status="running",
-        planned_analyzers=2,
-        expires_delta=timedelta(milliseconds=40),
-    )
+def test_sse_emits_expired_on_live_event_after_expiry_without_idle_poll(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Active stream checks expires_at before forwarding live events using a deterministic clock."""
+    import app.api.events as events_api
+
+    base_now = datetime(2026, 12, 31, 12, 0, 0, tzinfo=UTC)
+    clock = [base_now]
+    monkeypatch.setattr(events_api, "_utcnow", lambda: clock[0])
+
+    sub = _make_submission("sub-active-exp", status="running", planned_analyzers=2)
+    sub.expires_at = base_now + timedelta(seconds=60)
     t1 = _make_tool_result(sub.id, "exif")
     sub_repo = _FakeSubmissionRepo({sub.id: sub})
     tool_repo = _FakeToolResultRepo({sub.id: []})
 
-    class _DelayedLivePubSub(_FakePubSub):
+    class _ControlledClockPubSub(_FakePubSub):
         async def get_message(
             self,
             ignore_subscribe_messages: bool = True,
             timeout: float = 0.5,
         ) -> dict[str, Any] | None:
-            # Sleep past expires_at and return a live tool_finished directly (never None).
-            await asyncio.sleep(0.08)
+            # Advance controlled clock past expires_at and return a live tool_finished directly (never None).
+            clock[0] = base_now + timedelta(seconds=61)
             return {
                 "type": "message",
                 "data": json.dumps(
@@ -891,16 +895,16 @@ def test_sse_emits_expired_on_live_event_after_expiry_without_idle_poll() -> Non
                 ),
             }
 
-    pubsub = _DelayedLivePubSub()
+    pubsub = _ControlledClockPubSub()
 
     @asynccontextmanager
-    async def delayed_sub(_sid: str) -> AsyncIterator[_FakePubSub]:
+    async def controlled_sub(_sid: str) -> AsyncIterator[_FakePubSub]:
         try:
             yield pubsub
         finally:
             pubsub.closed = True
 
-    _override_repos(sub_repo, tool_repo, delayed_sub)
+    _override_repos(sub_repo, tool_repo, controlled_sub)
     client = TestClient(app)
     res = client.get(f"/api/submissions/{sub.id}/events")
     assert res.status_code == 200
@@ -910,6 +914,97 @@ def test_sse_emits_expired_on_live_event_after_expiry_without_idle_poll() -> Non
     assert frames[1]["data"]["completed_tools"] == 0
     assert frames[1]["data"]["total_tools"] == 0
     assert pubsub.closed is True
+
+
+@pytest.mark.parametrize(
+    "path_name",
+    ["initial", "terminal", "idle_recovery", "redis_fallback"],
+)
+def test_sse_emits_expired_when_submission_expires_during_tool_query(
+    monkeypatch: pytest.MonkeyPatch,
+    path_name: str,
+) -> None:
+    """All four snapshot paths recheck expiry after tools.list_for_submission() before emitting."""
+    import app.api.events as events_api
+
+    base_now = datetime(2026, 12, 31, 12, 0, 0, tzinfo=UTC)
+    clock = [base_now]
+    monkeypatch.setattr(events_api, "_utcnow", lambda: clock[0])
+
+    sub_running = _make_submission(f"sub-race-{path_name}", status="running", planned_analyzers=2)
+    sub_running.expires_at = base_now + timedelta(seconds=60)
+    sub_done = _make_submission(f"sub-race-{path_name}", status="completed", planned_analyzers=2)
+    sub_done.expires_at = base_now + timedelta(seconds=60)
+    t1 = _make_tool_result(sub_running.id, "exif")
+
+    expire_on_tool_call = 1 if path_name in {"initial", "redis_fallback"} else 2
+
+    class _ExpiringToolRepo(_FakeToolResultRepo):
+        def __init__(self) -> None:
+            super().__init__({sub_running.id: [t1]})
+            self.calls = 0
+
+        async def list_for_submission(self, submission_id: str) -> list[ToolResult]:
+            self.calls += 1
+            if self.calls == expire_on_tool_call:
+                clock[0] = base_now + timedelta(seconds=61)
+            return [t1]
+
+    class _TransitionSubRepo(_FakeSubmissionRepo):
+        def __init__(self) -> None:
+            super().__init__({sub_running.id: sub_running})
+            self.calls = 0
+
+        async def get(self, submission_id: str) -> Submission | None:
+            self.calls += 1
+            if path_name in {"terminal", "idle_recovery"} and self.calls >= 3:
+                return sub_done
+            return sub_running
+
+    sub_repo = _TransitionSubRepo()
+    tool_repo = _ExpiringToolRepo()
+    pubsub = _FakePubSub()
+
+    if path_name == "terminal":
+        pubsub.push(
+            "done",
+            {
+                "submission_id": sub_running.id,
+                "status": "done",
+                "progress": 100,
+                "completed_tools": 1,
+                "total_tools": 2,
+            },
+        )
+    elif path_name == "idle_recovery":
+        monkeypatch.setattr(events_api, "DB_TERMINAL_CHECK_INTERVAL_SECONDS", 0.0)
+        monkeypatch.setattr(events_api, "PUBSUB_POLL_TIMEOUT_SECONDS", 0.01)
+
+    @asynccontextmanager
+    async def path_sub(_sid: str) -> AsyncIterator[_FakePubSub]:
+        if path_name == "redis_fallback":
+            raise RedisError("redis connection failed")
+        try:
+            yield pubsub
+        finally:
+            pubsub.closed = True
+
+    _override_repos(sub_repo, tool_repo, path_sub)
+    client = TestClient(app)
+    res = client.get(f"/api/submissions/{sub_running.id}/events")
+    assert res.status_code == 200
+    frames = _parse_sse_frames(res.text)
+
+    if path_name in {"initial", "redis_fallback"}:
+        assert [f["event"] for f in frames] == ["expired"]
+    else:
+        assert [f["event"] for f in frames] == ["snapshot", "expired"]
+
+    assert frames[-1]["data"]["status"] == "expired"
+    assert frames[-1]["data"]["completed_tools"] == 0
+    assert frames[-1]["data"]["total_tools"] == 0
+    if path_name != "redis_fallback":
+        assert pubsub.closed is True
 
 
 def test_sse_ignores_stale_failed_event_during_active_retry_and_delivers_next_result() -> None:

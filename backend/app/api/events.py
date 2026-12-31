@@ -46,10 +46,14 @@ def get_event_subscriber() -> EventSubscriberFactory:
     return subscribe_submission_events
 
 
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
 def _is_expired(status: str, expires_at: datetime) -> bool:
     if expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=UTC)
-    return status == "expired" or expires_at <= datetime.now(UTC)
+    return status == "expired" or expires_at <= _utcnow()
 
 
 def _expired_payload(submission_id: str) -> dict[str, Any]:
@@ -60,6 +64,49 @@ def _expired_payload(submission_id: str) -> dict[str, Any]:
         "completed_tools": 0,
         "total_tools": 0,
     }
+
+
+async def _load_snapshot_or_expired(
+    submission: Any,
+    tools: ToolResultRepository,
+    *,
+    snapshot_event_id: str,
+    expired_event_id: str,
+    retry_ms: int | None = None,
+) -> tuple[bool, dict[str, Any] | None, str]:
+    """Fetch tool results and recheck expiry immediately before formatting a snapshot."""
+    if _is_expired(submission.status, submission.expires_at):
+        return (
+            True,
+            None,
+            format_sse(
+                "expired",
+                _expired_payload(submission.id),
+                event_id=expired_event_id,
+            ),
+        )
+    results = await tools.list_for_submission(submission.id)
+    if _is_expired(submission.status, submission.expires_at):
+        return (
+            True,
+            None,
+            format_sse(
+                "expired",
+                _expired_payload(submission.id),
+                event_id=expired_event_id,
+            ),
+        )
+    snapshot = build_snapshot_payload(submission, results)
+    return (
+        False,
+        snapshot,
+        format_sse(
+            "snapshot",
+            snapshot,
+            event_id=snapshot_event_id,
+            retry_ms=retry_ms,
+        ),
+    )
 
 
 def _tool_result_fingerprint(result: dict[str, Any]) -> str:
@@ -139,17 +186,18 @@ async def stream_submission_events(
                 current = await submissions.get(submission_id)
                 if current is None:
                     return
-                if _is_expired(current.status, current.expires_at):
-                    seq += 1
-                    yield format_sse(
-                        "expired",
-                        _expired_payload(current.id),
-                        event_id=f"{submission_id}:expired:{seq}",
-                    )
-                    return
                 current_expires_at = current.expires_at
-                results = await tools.list_for_submission(submission_id)
-                snapshot = build_snapshot_payload(current, results)
+                seq += 1
+                expired, snapshot, frame = await _load_snapshot_or_expired(
+                    current,
+                    tools,
+                    snapshot_event_id=f"{submission_id}:snapshot:{seq}",
+                    expired_event_id=f"{submission_id}:expired:{seq}",
+                    retry_ms=SSE_RETRY_MS,
+                )
+                if expired or snapshot is None:
+                    yield frame
+                    return
 
                 for item in snapshot["results"]:
                     if isinstance(item, dict):
@@ -157,13 +205,7 @@ async def stream_submission_events(
                         if isinstance(tool_name, str):
                             sent_tools[tool_name] = _tool_result_fingerprint(item)
 
-                seq += 1
-                yield format_sse(
-                    "snapshot",
-                    snapshot,
-                    event_id=f"{submission_id}:snapshot:{seq}",
-                    retry_ms=SSE_RETRY_MS,
-                )
+                yield frame
 
                 if snapshot["status"] in TERMINAL_EVENT_TYPES:
                     seq += 1
@@ -227,18 +269,19 @@ async def stream_submission_events(
                                 )
                                 break
                             if _is_terminal_submission_status(latest.status):
-                                latest_results = await tools.list_for_submission(
-                                    submission_id
-                                )
-                                latest_snapshot = build_snapshot_payload(
-                                    latest, latest_results
-                                )
                                 seq += 1
-                                yield format_sse(
-                                    "snapshot",
-                                    latest_snapshot,
-                                    event_id=f"{submission_id}:snapshot:{seq}",
+                                expired, latest_snapshot, frame = (
+                                    await _load_snapshot_or_expired(
+                                        latest,
+                                        tools,
+                                        snapshot_event_id=f"{submission_id}:snapshot:{seq}",
+                                        expired_event_id=f"{submission_id}:expired:{seq}",
+                                    )
                                 )
+                                if expired or latest_snapshot is None:
+                                    yield frame
+                                    break
+                                yield frame
                                 seq += 1
                                 yield format_sse(
                                     latest_snapshot["status"],
@@ -308,18 +351,19 @@ async def stream_submission_events(
                         if not _is_terminal_submission_status(latest.status):
                             # Ignore stale terminal events from an earlier attempt while a retry is active.
                             continue
-                        latest_results = await tools.list_for_submission(
-                            submission_id
-                        )
-                        latest_snapshot = build_snapshot_payload(
-                            latest, latest_results
-                        )
                         seq += 1
-                        yield format_sse(
-                            "snapshot",
-                            latest_snapshot,
-                            event_id=f"{submission_id}:snapshot:{seq}",
+                        expired, latest_snapshot, frame = (
+                            await _load_snapshot_or_expired(
+                                latest,
+                                tools,
+                                snapshot_event_id=f"{submission_id}:snapshot:{seq}",
+                                expired_event_id=f"{submission_id}:expired:{seq}",
+                            )
                         )
+                        if expired or latest_snapshot is None:
+                            yield frame
+                            break
+                        yield frame
                         seq += 1
                         last_activity = monotonic()
                         yield format_sse(
@@ -352,21 +396,14 @@ async def stream_submission_events(
             )
             current = await submissions.get(submission_id)
             if current is not None:
-                if _is_expired(current.status, current.expires_at):
-                    yield format_sse(
-                        "expired",
-                        _expired_payload(current.id),
-                        event_id=f"{submission_id}:expired:fallback",
-                    )
-                    return
-                results = await tools.list_for_submission(submission_id)
-                snapshot = build_snapshot_payload(current, results)
-                yield format_sse(
-                    "snapshot",
-                    snapshot,
-                    event_id=f"{submission_id}:snapshot:fallback",
+                _expired, _snapshot, frame = await _load_snapshot_or_expired(
+                    current,
+                    tools,
+                    snapshot_event_id=f"{submission_id}:snapshot:fallback",
+                    expired_event_id=f"{submission_id}:expired:fallback",
                     retry_ms=SSE_RETRY_MS,
                 )
+                yield frame
 
     return StreamingResponse(
         event_generator(),
