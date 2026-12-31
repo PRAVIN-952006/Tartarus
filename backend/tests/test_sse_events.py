@@ -253,7 +253,18 @@ def test_sse_streams_live_events_deduplicates_and_scopes_to_submission() -> None
     second = _make_tool_result(sub.id, "strings")
     third = _make_tool_result(sub.id, "zsteg")
 
-    sub_repo = _FakeSubmissionRepo({sub.id: sub})
+    sub_done = _make_submission(sub.id, status="completed", planned_analyzers=3)
+
+    class _LiveSeqSubRepo(_FakeSubmissionRepo):
+        def __init__(self) -> None:
+            super().__init__({sub.id: sub})
+            self.calls = 0
+
+        async def get(self, submission_id: str) -> Submission | None:
+            self.calls += 1
+            return sub_done if self.calls >= 3 else sub
+
+    sub_repo = _LiveSeqSubRepo()
     tool_repo = _FakeToolResultRepo({sub.id: [existing]})
 
     pubsub = _FakePubSub()
@@ -349,7 +360,18 @@ def test_sse_reconnect_recovers_missed_results_without_duplicates() -> None:
     t3 = _make_tool_result(sub.id, "bitplanes")
 
     # During disconnect, t2 finished and was persisted to DB.
-    sub_repo = _FakeSubmissionRepo({sub.id: sub})
+    sub_done = _make_submission(sub.id, status="completed", planned_analyzers=3)
+
+    class _ReconSeqSubRepo(_FakeSubmissionRepo):
+        def __init__(self) -> None:
+            super().__init__({sub.id: sub})
+            self.calls = 0
+
+        async def get(self, submission_id: str) -> Submission | None:
+            self.calls += 1
+            return sub_done if self.calls >= 3 else sub
+
+    sub_repo = _ReconSeqSubRepo()
     tool_repo = _FakeToolResultRepo({sub.id: [t1, t2]})
 
     pubsub = _FakePubSub()
@@ -832,10 +854,172 @@ def test_sse_allows_changed_tool_result_on_retry_while_filtering_identical_dupli
     assert pubsub.closed is True
 
 
+def test_sse_emits_expired_on_live_event_after_expiry_without_idle_poll() -> None:
+    """Active stream checks expires_at before forwarding live events even with zero idle polls."""
+    sub = _make_submission(
+        "sub-active-exp",
+        status="running",
+        planned_analyzers=2,
+        expires_delta=timedelta(milliseconds=40),
+    )
+    t1 = _make_tool_result(sub.id, "exif")
+    sub_repo = _FakeSubmissionRepo({sub.id: sub})
+    tool_repo = _FakeToolResultRepo({sub.id: []})
+
+    class _DelayedLivePubSub(_FakePubSub):
+        async def get_message(
+            self,
+            ignore_subscribe_messages: bool = True,
+            timeout: float = 0.5,
+        ) -> dict[str, Any] | None:
+            # Sleep past expires_at and return a live tool_finished directly (never None).
+            await asyncio.sleep(0.08)
+            return {
+                "type": "message",
+                "data": json.dumps(
+                    {
+                        "event": "tool_finished",
+                        "data": {
+                            "submission_id": sub.id,
+                            "status": "running",
+                            "progress": 50,
+                            "completed_tools": 1,
+                            "total_tools": 2,
+                            "result": t1.model_dump(mode="json"),
+                        },
+                    }
+                ),
+            }
+
+    pubsub = _DelayedLivePubSub()
+
+    @asynccontextmanager
+    async def delayed_sub(_sid: str) -> AsyncIterator[_FakePubSub]:
+        try:
+            yield pubsub
+        finally:
+            pubsub.closed = True
+
+    _override_repos(sub_repo, tool_repo, delayed_sub)
+    client = TestClient(app)
+    res = client.get(f"/api/submissions/{sub.id}/events")
+    assert res.status_code == 200
+    frames = _parse_sse_frames(res.text)
+    assert [f["event"] for f in frames] == ["snapshot", "expired"]
+    assert frames[1]["data"]["status"] == "expired"
+    assert frames[1]["data"]["completed_tools"] == 0
+    assert frames[1]["data"]["total_tools"] == 0
+    assert pubsub.closed is True
+
+
+def test_sse_ignores_stale_failed_event_during_active_retry_and_delivers_next_result() -> None:
+    """A delayed failed event from an earlier attempt is ignored while DB shows active retry."""
+    sub_running = _make_submission("sub-stale-fail", status="running", planned_analyzers=2)
+    sub_done = _make_submission("sub-stale-fail", status="completed", planned_analyzers=2)
+    t1 = _make_tool_result(sub_running.id, "exif")
+    t2 = _make_tool_result(sub_running.id, "strings")
+
+    class _RetrySeqSubRepo(_FakeSubmissionRepo):
+        def __init__(self) -> None:
+            super().__init__({sub_running.id: sub_running})
+            self.calls = 0
+
+        async def get(self, submission_id: str) -> Submission | None:
+            self.calls += 1
+            # Calls 1 & 2: initial + post-subscribe snapshot -> running
+            # Call 3: DB check for stale failed event -> still running (retry active)
+            # Call 4+: DB check for genuine done event -> completed
+            return sub_done if self.calls >= 4 else sub_running
+
+    class _RetrySeqToolRepo(_FakeToolResultRepo):
+        def __init__(self) -> None:
+            super().__init__({sub_running.id: [t1]})
+            self.calls = 0
+
+        async def list_for_submission(self, submission_id: str) -> list[ToolResult]:
+            self.calls += 1
+            return [t1, t2] if self.calls >= 2 else [t1]
+
+    sub_repo = _RetrySeqSubRepo()
+    tool_repo = _RetrySeqToolRepo()
+    pubsub = _FakePubSub()
+
+    # 1. Delayed failed event from a previous attempt while DB is already retrying (running).
+    pubsub.push(
+        "failed",
+        {
+            "submission_id": sub_running.id,
+            "status": "failed",
+            "progress": 50,
+            "completed_tools": 1,
+            "total_tools": 2,
+        },
+    )
+    # 2. Retry's next tool_finished event must still be delivered live.
+    pubsub.push(
+        "tool_finished",
+        {
+            "submission_id": sub_running.id,
+            "status": "running",
+            "progress": 99,
+            "completed_tools": 2,
+            "total_tools": 2,
+            "result": t2.model_dump(mode="json"),
+        },
+    )
+    # 3. Genuine done event once retry completes in DB.
+    pubsub.push(
+        "done",
+        {
+            "submission_id": sub_running.id,
+            "status": "done",
+            "progress": 100,
+            "completed_tools": 2,
+            "total_tools": 2,
+        },
+    )
+
+    @asynccontextmanager
+    async def retry_sub(_sid: str) -> AsyncIterator[_FakePubSub]:
+        try:
+            yield pubsub
+        finally:
+            pubsub.closed = True
+
+    _override_repos(sub_repo, tool_repo, retry_sub)
+    client = TestClient(app)
+    res = client.get(f"/api/submissions/{sub_running.id}/events")
+    assert res.status_code == 200
+    frames = _parse_sse_frames(res.text)
+    assert [f["event"] for f in frames] == [
+        "snapshot",
+        "tool_finished",
+        "snapshot",
+        "done",
+    ]
+    assert frames[1]["data"]["result"]["tool"] == "strings"
+    assert [r["tool"] for r in frames[2]["data"]["results"]] == ["exif", "strings"]
+    assert frames[3]["data"]["status"] == "done"
+    assert pubsub.closed is True
+
+
 def test_twenty_concurrent_sse_streams_release_all_subscriptions() -> None:
     async def _run() -> None:
         sub = _make_submission("sub-20tabs", status="running", planned_analyzers=1)
-        sub_repo = _FakeSubmissionRepo({sub.id: sub})
+        sub_done = _make_submission("sub-20tabs", status="completed", planned_analyzers=1)
+
+        class _ConcurrentSubRepo(_FakeSubmissionRepo):
+            def __init__(self) -> None:
+                super().__init__({sub.id: sub})
+                self.calls = 0
+
+            async def get(self, submission_id: str) -> Submission | None:
+                self.calls += 1
+                # First 40 lookups (initial + post-subscribe for 20 tabs) see running;
+                # terminal validation lookups see completed.
+                return sub_done if self.calls > 40 else sub
+
+        sub_repo = _ConcurrentSubRepo()
         tool_repo = _FakeToolResultRepo({sub.id: []})
 
         active_subscriptions = 0

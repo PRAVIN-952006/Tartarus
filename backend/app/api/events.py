@@ -114,13 +114,7 @@ async def stream_submission_events(
         async def expired_stream() -> AsyncIterator[str]:
             yield format_sse(
                 "expired",
-                {
-                    "submission_id": initial_submission.id,
-                    "status": "expired",
-                    "progress": 0,
-                    "completed_tools": 0,
-                    "total_tools": 0,
-                },
+                _expired_payload(initial_submission.id),
                 event_id=f"{initial_submission.id}:expired",
             )
 
@@ -153,6 +147,7 @@ async def stream_submission_events(
                         event_id=f"{submission_id}:expired:{seq}",
                     )
                     return
+                current_expires_at = current.expires_at
                 results = await tools.list_for_submission(submission_id)
                 snapshot = build_snapshot_payload(current, results)
 
@@ -208,23 +203,26 @@ async def stream_submission_events(
                         break
 
                     if raw_msg is None:
+                        if _is_expired("running", current_expires_at):
+                            seq += 1
+                            yield format_sse(
+                                "expired",
+                                _expired_payload(submission_id),
+                                event_id=f"{submission_id}:expired:{seq}",
+                            )
+                            break
                         now = monotonic()
                         if now - last_db_check >= DB_TERMINAL_CHECK_INTERVAL_SECONDS:
                             last_db_check = now
                             latest = await submissions.get(submission_id)
                             if latest is None:
                                 break
+                            current_expires_at = latest.expires_at
                             if _is_expired(latest.status, latest.expires_at):
                                 seq += 1
                                 yield format_sse(
                                     "expired",
-                                    {
-                                        "submission_id": latest.id,
-                                        "status": "expired",
-                                        "progress": 0,
-                                        "completed_tools": 0,
-                                        "total_tools": 0,
-                                    },
+                                    _expired_payload(latest.id),
                                     event_id=f"{submission_id}:expired:{seq}",
                                 )
                                 break
@@ -264,6 +262,15 @@ async def stream_submission_events(
                             yield ": keepalive\n\n"
                         continue
 
+                    if _is_expired("running", current_expires_at):
+                        seq += 1
+                        yield format_sse(
+                            "expired",
+                            _expired_payload(submission_id),
+                            event_id=f"{submission_id}:expired:{seq}",
+                        )
+                        break
+
                     parsed = _parse_pubsub_message(raw_msg)
                     if parsed is None:
                         continue
@@ -285,35 +292,48 @@ async def stream_submission_events(
                                 continue
                             sent_tools[tool_name] = fingerprint
 
-                    if event_name in {"done", "failed"}:
+                    if event_name in TERMINAL_EVENT_TYPES:
                         latest = await submissions.get(submission_id)
-                        if latest is not None:
-                            if _is_expired(latest.status, latest.expires_at):
-                                seq += 1
-                                yield format_sse(
-                                    "expired",
-                                    {
-                                        "submission_id": latest.id,
-                                        "status": "expired",
-                                        "progress": 0,
-                                        "completed_tools": 0,
-                                        "total_tools": 0,
-                                    },
-                                    event_id=f"{submission_id}:expired:{seq}",
-                                )
-                                break
-                            latest_results = await tools.list_for_submission(
-                                submission_id
-                            )
-                            latest_snapshot = build_snapshot_payload(
-                                latest, latest_results
-                            )
+                        if latest is None:
+                            break
+                        current_expires_at = latest.expires_at
+                        if _is_expired(latest.status, latest.expires_at):
                             seq += 1
                             yield format_sse(
-                                "snapshot",
-                                latest_snapshot,
-                                event_id=f"{submission_id}:snapshot:{seq}",
+                                "expired",
+                                _expired_payload(latest.id),
+                                event_id=f"{submission_id}:expired:{seq}",
                             )
+                            break
+                        if not _is_terminal_submission_status(latest.status):
+                            # Ignore stale terminal events from an earlier attempt while a retry is active.
+                            continue
+                        latest_results = await tools.list_for_submission(
+                            submission_id
+                        )
+                        latest_snapshot = build_snapshot_payload(
+                            latest, latest_results
+                        )
+                        seq += 1
+                        yield format_sse(
+                            "snapshot",
+                            latest_snapshot,
+                            event_id=f"{submission_id}:snapshot:{seq}",
+                        )
+                        seq += 1
+                        last_activity = monotonic()
+                        yield format_sse(
+                            latest_snapshot["status"],
+                            {
+                                "submission_id": latest_snapshot["submission_id"],
+                                "status": latest_snapshot["status"],
+                                "progress": latest_snapshot["progress"],
+                                "completed_tools": latest_snapshot["completed_tools"],
+                                "total_tools": latest_snapshot["total_tools"],
+                            },
+                            event_id=f"{submission_id}:{latest_snapshot['status']}:{seq}",
+                        )
+                        break
 
                     seq += 1
                     last_activity = monotonic()
@@ -322,9 +342,6 @@ async def stream_submission_events(
                         payload,
                         event_id=f"{submission_id}:{event_name}:{seq}",
                     )
-
-                    if event_name in TERMINAL_EVENT_TYPES:
-                        break
         except asyncio.CancelledError:
             raise
         except (RedisError, OSError) as exc:
