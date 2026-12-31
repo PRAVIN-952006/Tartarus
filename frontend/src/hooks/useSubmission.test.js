@@ -414,6 +414,22 @@ describe('useSubmission state reducers', () => {
     assert.equal(expired.progress, 0);
   });
 
+  it('keeps REST upload details through live updates and discards them on either expiry event', () => {
+    const upload = { filename: 'kite.png', mime: 'image/png', size: 12, sha256: 'a'.repeat(64) };
+    const queued = { submission_id: 's', status: 'queued', total_tools: 2, ...upload };
+    const running = mergeSubmissionSnapshot(queued, { submission_id: 's', status: 'running' });
+    const partial = mergeToolResult(running, { result: { tool: 'file', status: 'ok' } });
+    assert.equal(partial.total_tools, 2);
+    const done = mergeProgressUpdate(partial, { status: 'done' });
+    for (const [key, value] of Object.entries(upload)) assert.equal(done[key], value);
+    for (const merge of [mergeSubmissionSnapshot, mergeProgressUpdate]) {
+      const expired = merge(done, { status: 'expired', ...upload });
+      for (const key of Object.keys(upload)) assert.equal(Object.hasOwn(expired, key), false);
+      assert.equal(expired.submission_id, 's');
+      assert.deepEqual(expired.results, []);
+    }
+  });
+
   it('clears cached results and counters immediately on an expired snapshot', () => {
     const cached = {
       submission_id: 'sub-exp',
@@ -849,6 +865,40 @@ describe('useSubmission hook lifecycle', () => {
       ['exif', 'strings', 'entropy'],
     );
 
+    harness.unmount();
+  });
+
+  it('treats HTTP 410 as terminal even without JSON or a working event stream', async () => {
+    globalThis.fetch = async () => ({ ok: false, status: 410 });
+    const harness = createHookHarness(useSubmission, ['gone']);
+    await env.flushMicrotasks();
+    assert.equal(harness.current.submission.status, 'expired');
+    assert.equal(harness.current.connectionMode, 'closed');
+    assert.equal(env.eventSources.length, 0);
+    assert.equal(env.timers.size, 0);
+    harness.unmount();
+  });
+
+  it('rejects malformed or mismatched reports and allows a fresh manual retry', async () => {
+    const responses = [
+      null,
+      { status: 'done', submission_id: 'wrong' },
+      { status: 'running', results: {} },
+      { status: 'done', submission_id: 'right' },
+    ];
+    globalThis.fetch = async () => makeJsonResponse(responses.shift());
+    const harness = createHookHarness(useSubmission, ['right']);
+    for (let i = 0; i < 3; i++) {
+      await env.flushMicrotasks();
+      assert.equal(harness.current.fetchState, 'error');
+      assert.equal(harness.current.submission, null);
+      assert.equal(env.eventSources.length, 0);
+      harness.current.retry();
+    }
+    await env.flushMicrotasks();
+    assert.equal(harness.current.fetchState, 'loaded');
+    assert.equal(harness.current.submission.submission_id, 'right');
+    assert.equal(harness.current.errorDetail, '');
     harness.unmount();
   });
 

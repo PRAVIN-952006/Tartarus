@@ -845,6 +845,7 @@ def test_get_submission_status_api_states_and_progress(tmp_path: Path) -> None:
     sub.status = "failed"
     failed = client.get("/api/submissions/sub-api")
     assert failed.json()["status"] == "failed"
+    assert failed.json()["progress"] == 50  # Same as the live snapshot.
     metadata = {
         "filename": sub.filename,
         "mime": sub.mime,
@@ -871,6 +872,15 @@ def test_get_submission_status_api_states_and_progress(tmp_path: Path) -> None:
     assert body4["results"] == []
     assert metadata.keys().isdisjoint(body4)
     assert expired == body4
+
+    class ExpiringRepo(InMemoryToolResultRepo):
+        async def list_for_submission(self, submission_id: str) -> list[ToolResult]:
+            sub.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+            return await tool_repo.list_for_submission(submission_id)
+
+    sub.expires_at = datetime.now(UTC) + timedelta(hours=1)
+    test_app.dependency_overrides[get_tool_result_repository] = ExpiringRepo
+    assert client.get("/api/submissions/sub-api").json() == expired
 
 
 def test_process_submission_runs_merged_file_size_analyzer_end_to_end(

@@ -27,6 +27,8 @@ export function ToolsPanel({ result, openPlanes, demo }) {
     () => narrow?.matches,
     () => false,
   );
+  // In a live run, moving a card to the other column would reset its log page and focus.
+  const [startedPending] = useState(pending);
   const [filter, setFilter] = useState('');
   const [expanded, setExpanded] = useState({});
   if (demo)
@@ -46,9 +48,10 @@ export function ToolsPanel({ result, openPlanes, demo }) {
       </Empty>
     );
 
-  const visible = tools
-    .filter((tool) => !filter || tool.status === filter)
-    .sort((a, b) => Number(b.status === 'found') - Number(a.status === 'found'));
+  const visible = tools.filter((tool) => !filter || tool.status === filter);
+  if (!startedPending) {
+    visible.sort((a, b) => Number(b.status === 'found') - Number(a.status === 'found'));
+  }
   const isOpen = (tool) => expanded[tool.key] ?? (tool.status === 'found' && tool.output.length <= 2000);
   const allOpen = visible.every((tool) => !tool.output || isOpen(tool));
 

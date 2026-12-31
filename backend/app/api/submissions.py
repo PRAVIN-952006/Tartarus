@@ -15,6 +15,7 @@ from app.api.deps import get_submission_repository, get_tool_result_repository
 from app.config import settings
 from app.db.repository import SubmissionRepository, ToolResultRepository
 from app.models import ToolResult
+from app.services.events import compute_submission_progress
 
 router = APIRouter(tags=["submissions"])
 
@@ -118,7 +119,7 @@ async def get_submission_status(
     if submission is None:
         raise HTTPException(status_code=404, detail="Submission not found")
 
-    if _is_expired(submission.status, submission.expires_at):
+    def expired_response() -> SubmissionStatusResponse:
         return SubmissionStatusResponse(
             submission_id=submission.id,
             status="expired",
@@ -128,14 +129,18 @@ async def get_submission_status(
             results=[],
         )
 
-    results = await tools.list_for_submission(submission_id)
-    finished_tools = len({result.tool for result in results})
-    total_tools = max(submission.planned_analyzers, finished_tools)
+    if _is_expired(submission.status, submission.expires_at):
+        return expired_response()
 
-    status = "done" if submission.status == "completed" else submission.status
-    progress = 100 if status == "done" else 0
-    if status == "running" and submission.planned_analyzers > 0:
-        progress = min(99, (100 * finished_tools) // submission.planned_analyzers)
+    results = await tools.list_for_submission(submission_id)
+    # As with live snapshots, the submission can expire while we read its reports.
+    if _is_expired(submission.status, submission.expires_at):
+        return expired_response()
+
+    finished_tools = len({result.tool for result in results})
+    status, progress, total_tools = compute_submission_progress(
+        submission.status, finished_tools, submission.planned_analyzers
+    )
 
     return SubmissionStatusResponse(
         submission_id=submission.id,

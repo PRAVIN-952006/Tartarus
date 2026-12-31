@@ -31,13 +31,26 @@ function Capture({ result, id, openPlanes, connectionMode }) {
     ? tools.filter((tool) => tool.flags.includes(flag) || tool.weak.includes(flag))
     : found;
   const preview = planePreview(id, planes, 'r_bit_0');
-  const complete = !pending && verdict !== 'Analysis failed';
+  const skipped = tools.filter((tool) => tool.status === 'skipped').length;
+  let detail = '';
+  if (pending) {
+    detail = total
+      ? `${completed} of ${total} tools finished · ${progress}%`
+      : 'Waiting for the analysis worker…';
+  } else if (problems.length) {
+    detail = `${problems.length} ${problems.length === 1 ? 'tool' : 'tools'} did not finish successfully.`;
+  } else if (skipped && skipped < total && tools.length === total && !sources.length) {
+    detail = `${skipped} of ${total} tools skipped.`;
+  } else if (total && (!sources.length || tools.length < total)) {
+    detail = `${tools.length} of ${total} tool reports available.`;
+  }
+
   let seal = verdict;
   if (captured) seal = 'Captured';
   else if (verdict === 'Findings detected') seal = 'Found';
   let tone = 'skipped';
   if (pending || verdict === 'Partial results') tone = 'timeout';
-  else if (!complete) tone = 'error';
+  else if (verdict === 'Analysis failed') tone = 'error';
   else if (flag || found.length) tone = 'found';
   else if (verdict === 'Nothing found') tone = 'nothing';
 
@@ -58,7 +71,11 @@ function Capture({ result, id, openPlanes, connectionMode }) {
           {verdict}
           {pending && connectionLabels[connectionMode] && (
             <span className="inline-flex items-center gap-1 rounded-full bg-paper-high px-3 py-1 font-mono text-xs text-ink">
-              <Radio size={14} className={connectionMode === 'sse' ? 'text-green' : 'text-gold'} aria-hidden="true" />
+              <Radio
+                size={14}
+                className={connectionMode === 'sse' ? 'text-green' : 'text-gold'}
+                aria-hidden="true"
+              />
               {connectionLabels[connectionMode]}
             </span>
           )}
@@ -109,15 +126,7 @@ function Capture({ result, id, openPlanes, connectionMode }) {
               .{' '}
             </>
           )}
-          {pending
-            ? completed + ' of ' + total + ' tools finished · ' + progress + '%'
-            : problems.length
-              ? problems.length +
-                (problems.length === 1 ? ' tool did' : ' tools did') +
-                ' not finish successfully.'
-              : !sources.length && total > 0
-                ? tools.length + ' of ' + total + ' tool reports available.'
-                : null}
+          {detail}
         </p>
       </div>
       {preview && (
