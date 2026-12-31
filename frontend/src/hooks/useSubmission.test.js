@@ -776,4 +776,79 @@ describe('useSubmission hook lifecycle', () => {
 
     harness.unmount();
   });
+
+  it('restores polling mode and clears transient notice after offline -> online recovery during polling fallback', async () => {
+    let fetchCount = 0;
+    globalThis.fetch = async () => {
+      fetchCount += 1;
+      const results =
+        fetchCount >= 4
+          ? [
+              { tool: 'exif', status: 'ok', summary: 'EXIF', duration_ms: 10 },
+              { tool: 'strings', status: 'ok', summary: 'Strings', duration_ms: 20 },
+              { tool: 'entropy', status: 'ok', summary: 'Entropy', duration_ms: 15 },
+            ]
+          : fetchCount >= 3
+            ? [
+                { tool: 'exif', status: 'ok', summary: 'EXIF', duration_ms: 10 },
+                { tool: 'strings', status: 'ok', summary: 'Strings', duration_ms: 20 },
+              ]
+            : [{ tool: 'exif', status: 'ok', summary: 'EXIF', duration_ms: 10 }];
+
+      return makeJsonResponse({
+        submission_id: 'sub-poll-offline',
+        status: 'running',
+        progress: Math.round((results.length / 4) * 100),
+        completed_tools: results.length,
+        total_tools: 4,
+        results,
+      });
+    };
+
+    const harness = createHookHarness(useSubmission, ['sub-poll-offline']);
+    await env.flushMicrotasks();
+
+    // Exhaust SSE reconnect attempts to activate polling fallback.
+    const source = env.eventSources[0];
+    for (let i = 0; i <= MAX_SSE_RECONNECT_ATTEMPTS; i += 1) {
+      source.triggerError({ readyState: 0 });
+    }
+    await env.flushMicrotasks();
+
+    assert.equal(source.closed, true);
+    assert.equal(harness.current.connectionMode, 'polling');
+    assert.equal(harness.current.transientNotice, '');
+    assert.equal(fetchCount, 2);
+
+    // Go offline while polling fallback is active -> enters reconnecting and pauses polls.
+    env.fakeWindow.dispatchEvent({ type: 'offline' });
+    assert.equal(harness.current.connectionMode, 'reconnecting');
+    assert.match(harness.current.transientNotice, /offline/i);
+    assert.equal(env.timers.size, 0);
+
+    // Come back online -> triggers immediate sync poll and clears transient notice on first nonterminal response.
+    env.fakeWindow.dispatchEvent({ type: 'online' });
+    assert.match(harness.current.transientNotice, /syncing/i);
+    await env.flushMicrotasks();
+
+    assert.equal(fetchCount, 3);
+    assert.equal(harness.current.connectionMode, 'polling');
+    assert.equal(harness.current.transientNotice, '');
+    assert.deepEqual(
+      harness.current.submission?.results.map((r) => r.tool),
+      ['exif', 'strings'],
+    );
+
+    // Subsequent scheduled poll continues normally in polling mode.
+    await env.advanceTimersByTime(POLL_INTERVAL_MS);
+    assert.equal(fetchCount, 4);
+    assert.equal(harness.current.connectionMode, 'polling');
+    assert.equal(harness.current.transientNotice, '');
+    assert.deepEqual(
+      harness.current.submission?.results.map((r) => r.tool),
+      ['exif', 'strings', 'entropy'],
+    );
+
+    harness.unmount();
+  });
 });

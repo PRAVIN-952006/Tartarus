@@ -427,7 +427,7 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
         const res = await fetch(`/api/submissions/${encodeURIComponent(submissionId)}`, {
           signal: controller.signal,
         });
-        if (disposed || paused) return;
+        if (disposed || paused || activeController !== controller) return;
 
         if (!res.ok) {
           let detail = `Server returned HTTP ${res.status}.`;
@@ -455,31 +455,29 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
         }
 
         const data = await res.json();
-        if (disposed || paused) return;
+        if (disposed || paused || activeController !== controller) return;
 
         transientFailures = 0;
         setSubmission((prev) => mergeSubmissionSnapshot(prev, data));
         setErrorDetail('');
-        if (!usingPollingFallback) {
-          setTransientNotice('');
-        }
+        setTransientNotice('');
         setFetchState('loaded');
 
         if (isTerminalStatus(data?.status)) {
           isTerminal = true;
-          setTransientNotice('');
           setConnectionMode('closed');
           teardownAll();
           return;
         }
 
         if (usingPollingFallback) {
+          setConnectionMode('polling');
           schedulePoll(POLL_INTERVAL_MS);
         } else if (eventSource === null) {
           openEventStream();
         }
       } catch (err) {
-        if (disposed || paused || err?.name === 'AbortError') return;
+        if (disposed || paused || activeController !== controller || err?.name === 'AbortError') return;
         handleTransientFailure(err?.message || 'Temporary network error.');
       }
     }
