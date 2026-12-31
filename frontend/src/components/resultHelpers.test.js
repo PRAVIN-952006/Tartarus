@@ -10,7 +10,8 @@ import {
 
 const normalize = (results, extra) => normalizeSubmission({ status: 'done', results, ...extra }, 'sub');
 const tool = (fields) => normalize([{ tool: 'strings', ...fields }]).tools[0];
-const flagged = (value, highlights) => highlightParts(value, highlights).filter((_, i) => i % 2);
+const flagged = (value, highlights, spans) =>
+  highlightParts(value, highlights, spans).filter((_, i) => i % 2);
 
 test('the worker status restores all five stamps, even for error/timeout and nothing with files', () => {
   for (const [status, analyzer_status] of [
@@ -52,6 +53,16 @@ test('a generic finding, partial analysis, all skipped and clean are different v
   assert.equal(verdict('nothing'), 'Nothing found');
   assert.equal(verdict(), 'No results');
   assert.equal(normalize([{ status: 'ok' }], { total_tools: 2 }).verdict, 'Partial results');
+});
+
+test('a missing report takes precedence over all skipped, even when every tool finished', () => {
+  const skipped = { status: 'skipped' };
+  const counts = { total_tools: 2, completed_tools: 2 };
+  assert.equal(normalize([skipped], { total_tools: 2 }).verdict, 'Partial results');
+  assert.equal(normalize([skipped], counts).verdict, 'Partial results');
+  assert.equal(normalize([], counts).verdict, 'Partial results');
+  assert.equal(normalize([skipped, { status: 'nothing' }], counts).verdict, 'Partial results');
+  assert.equal(normalize([skipped, skipped], counts).verdict, 'All tools skipped');
 });
 
 test('submission lifecycle takes precedence over partial tool results', () => {
@@ -146,10 +157,45 @@ test('10,000 lines keep CRLF, whitespace and the last flag intact for copying', 
 
 test('unbroken lines stay bounded and a flag crossing the 32 KiB boundary is still highlighted', () => {
   const raw = 'x'.repeat(32764) + ' CTF{edge}' + 'y'.repeat(100000);
-  const pages = outputPages(raw, 'CTF{edge}');
+  const pages = outputPages(raw);
   assert.ok(pages.every((page) => page.first === 1 && page.size <= 32768));
   assert.equal(pages.flatMap((page) => page.lines).join(''), raw);
-  assert.deepEqual(flagged(pages[1].lines[0], []), ['CTF{edge}']);
+  assert.deepEqual(flagged(pages[1].lines[0], [], pages[1].spans), ['CTF{edge}']);
+});
+
+test('a second literal flag spanning the 32 KiB boundary stays highlighted alongside the first', () => {
+  const flags = ['team{one}', 'custom.[two]+'];
+  const output = flags[0].padEnd(32764, ' ') + flags[1] + ' tail';
+  const result = tool({ status: 'ok', flags, output });
+  const pages = outputPages(result.output, result.highlights);
+  const chunks = pages.flatMap((page) => page.lines);
+  assert.equal(chunks.join(''), output);
+  assert.deepEqual(pages.flatMap((page) => flagged(page.lines[0], result.highlights, page.spans)), flags);
+});
+
+test('long literal and low-confidence flags survive later page breaks without splitting Unicode', () => {
+  const flag = 'other{' + 'x'.repeat(3000) + '}';
+  const weak = 'team{check}';
+  const text = 'a'.repeat(32767) + '🐈' + ' '.repeat(32764) + flag.padEnd(32764) + weak;
+  const result = tool({
+    status: 'ok',
+    flags: [flag],
+    output: { text, meta: { highlights: [{ kind: 'flag', value: weak, confidence: 'low' }] } },
+  });
+  const pages = outputPages(text, result.highlights);
+  const chunks = pages.flatMap((page) => page.lines);
+  assert.equal(chunks.join(''), text);
+  assert.ok(chunks.every((chunk) => chunk.isWellFormed() && chunk.length <= 32768));
+  const marks = pages.flatMap((page) => flagged(page.lines[0], result.highlights, page.spans));
+  assert.deepEqual(marks, [flag, weak]);
+});
+
+test('a flag larger than a page is marked on both sides without rendering one giant line', () => {
+  const flag = 'CTF{' + 'π'.repeat(70000) + '}';
+  const pages = outputPages('prefix ' + flag + ' suffix');
+  const marks = pages.flatMap((page) => flagged(page.lines[0], [], page.spans));
+  assert.equal(marks.join(''), flag);
+  assert.ok(pages.every((page) => page.size <= 32768));
 });
 
 test('artifact links stay under the submission route and ignore unsafe or duplicate entries', () => {

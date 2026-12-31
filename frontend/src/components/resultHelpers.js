@@ -99,12 +99,10 @@ function flagRanges(line, values = []) {
       start = line.indexOf(value, start + value.length);
     }
   }
-  return spans;
+  return spans.sort(([a, endA], [b, endB]) => a - b || endB - endA);
 }
 
-export function highlightParts(line, values) {
-  const spans = flagRanges(line, values);
-  spans.sort(([a, endA], [b, endB]) => a - b || endB - endA);
+export function highlightParts(line, values, spans = flagRanges(line, values)) {
   const parts = [];
   let cursor = 0;
   for (const [start, end] of spans) {
@@ -161,7 +159,7 @@ function normalizeTool(raw, index) {
   };
 }
 
-function verdict(data, tools, flags) {
+function verdict(data, tools, flags, total) {
   if (data.status === 'expired') return 'Expired';
   if (data.status === 'failed') return 'Analysis failed';
   if (data.status === 'queued') return 'Queued';
@@ -169,11 +167,10 @@ function verdict(data, tools, flags) {
   if (flags.length) return flags.length === 1 ? 'Flag found' : 'Flags found';
   if (tools.some((tool) => tool.weak.length)) return 'Possible flag';
   if (tools.some((tool) => tool.status === 'found')) return 'Findings detected';
+  if (tools.length < total) return 'Partial results';
   if (!tools.length) return text(data.verdict) || 'No results';
   if (tools.every((tool) => tool.status === 'skipped')) return 'All tools skipped';
-  if (tools.some((tool) => ['timeout', 'error'].includes(tool.status)) || data.total_tools > tools.length) {
-    return 'Partial results';
-  }
+  if (tools.some((tool) => tool.status !== 'nothing')) return 'Partial results';
   return 'Nothing found';
 }
 
@@ -195,6 +192,7 @@ export function normalizeSubmission(payload, id = payload?.submission_id) {
   const flags = [...new Set(tools.flatMap((tool) => tool.flags))];
   const candidates = [...new Set(tools.flatMap((tool) => tool.weak))];
   const completed = count(data.completed_tools) ? Math.max(tools.length, data.completed_tools) : tools.length;
+  const total = count(data.total_tools) ? Math.max(completed, data.total_tools) : completed;
   const planes = tools.find((tool) => tool.name === 'bitplanes');
   return {
     file: fileDetails(data, results),
@@ -207,44 +205,56 @@ export function normalizeSubmission(payload, id = payload?.submission_id) {
           (item) => item.available && item.bit != null,
         ).length
       : 0,
-    verdict: verdict(data, tools, flags),
+    verdict: verdict(data, tools, flags, total),
     completed,
     pending: data.status === 'queued' || data.status === 'running',
     progress: count(data.progress) ? Math.min(data.progress, 100) : 0,
-    total: count(data.total_tools) ? Math.max(completed, data.total_tools) : completed,
+    total,
   };
 }
 
 // Bound both the number of lines and the size of an unbroken line in each render.
 // Only the display is normalized. Copy uses the untouched string from the response.
-export function outputPages(raw, flag) {
+export function outputPages(raw, highlights = []) {
   const lines = raw.split(/\r\n?|\n/);
   if (!lines.at(-1)) lines.pop();
   const pages = [];
   const limit = 32768;
   let page;
   for (const [index, line] of lines.entries()) {
-    let start = 0;
-    do {
-      let end = start + limit;
-      if (end < line.length) {
-        // Keep matching text intact at the edge of a long line, including custom flags.
-        const left = Math.max(start, end - 1024);
-        const edge = line.slice(left, end + 1024);
-        for (const [offset, stop] of flagRanges(edge, flag ? [flag] : [])) {
-          if (left + offset < end && left + stop > end) end = left + offset;
-        }
-        if (/[\uD800-\uDBFF]/.test(line[end - 1])) end--;
-      }
-      const part = line.slice(start, end);
-      if (!page || page.lines.length >= 120 || page.size + part.length > limit) {
+    if (line.length <= limit) {
+      if (!page || page.lines.length >= 120 || page.size + line.length > limit) {
         page = { first: index + 1, lines: [], size: 0 };
         pages.push(page);
       }
-      page.lines.push(part);
-      page.size += part.length;
+      page.lines.push(line);
+      page.size += line.length;
+      continue;
+    }
+
+    // Split a single long line using its original matches, including every literal
+    // highlight. A match larger than one page stays marked on both sides of the cut.
+    page = null;
+    const ranges = flagRanges(line, highlights);
+    let next = 0;
+    let start = 0;
+    while (start < line.length) {
+      let end = Math.min(start + limit, line.length);
+      const spans = [];
+      while (next < ranges.length && ranges[next][0] < end) {
+        const [left, right] = ranges[next];
+        if (right > end && left > start && right - left <= limit) {
+          end = left;
+          break;
+        }
+        spans.push([Math.max(0, left - start), Math.min(end, right) - start]);
+        if (right > end) break;
+        next++;
+      }
+      if (end - start > 1 && end < line.length && /[\uD800-\uDBFF]/.test(line[end - 1])) end--;
+      pages.push({ first: index + 1, lines: [line.slice(start, end)], size: end - start, spans });
       start = end;
-    } while (start < line.length);
+    }
   }
   return pages;
 }

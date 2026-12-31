@@ -20,34 +20,42 @@ const titles = {
 
 const icons = { found: Check, nothing: Check, error: X, timeout: Clock };
 
-function Highlighted({ value, highlights }) {
-  return highlightParts(value, highlights).map((part, i) => (i % 2 ? <mark key={i}>{part}</mark> : part));
+function Highlighted({ value, highlights, spans }) {
+  return highlightParts(value, highlights, spans).map((part, i) =>
+    i % 2 ? <mark key={i}>{part}</mark> : part,
+  );
 }
 
 function Output({ tool }) {
-  const { output, name, highlights } = tool;
-  const flag = tool.flags[0] || tool.weak[0];
-  const pages = useMemo(() => outputPages(output, flag), [output, flag]);
-  const hit = useMemo(
-    () => (flag ? pages.findIndex((page) => page.lines.some((line) => line.includes(flag))) : -1),
-    [flag, pages],
-  );
+  const { output, name, highlights, flags, weak } = tool;
+  const pages = useMemo(() => outputPages(output, highlights), [output, highlights]);
   const [index, setIndex] = useState(0);
   const current = Math.min(index, pages.length - 1);
+  const hits = useMemo(() => {
+    if (pages.length < 2 || (!flags.length && !weak.length)) return [];
+    const values = new Set([...flags, ...weak]);
+    return pages.flatMap(({ lines, spans }, page) => {
+      const parts = highlightParts(lines.join('\n'), highlights, spans);
+      const flag = parts.find((part, i) => i % 2 && values.has(part));
+      return flag ? [{ page, flag }] : [];
+    });
+  }, [pages, highlights, flags, weak]);
+  const hit = hits.find((item) => item.page > current) ?? hits[0];
   const region = useRef(null);
-  const jumping = useRef(false);
+  const jumping = useRef(null);
 
   useLayoutEffect(() => {
-    if (!jumping.current) return;
-    jumping.current = false;
+    const flag = jumping.current;
+    if (!flag) return;
+    jumping.current = null;
     region.current.focus({ preventScroll: true });
     const match = Array.from(region.current.querySelectorAll('mark')).find(
       (mark) => mark.textContent === flag,
     );
     match?.scrollIntoView({ block: 'center', inline: 'center' });
-  }, [current, flag]);
+  }, [current]);
 
-  const { first, lines } = pages[current];
+  const { first, lines, spans } = pages[current];
   const numbers = lines.map((_, i) => first + i).join('\n');
 
   return (
@@ -64,7 +72,7 @@ function Output({ tool }) {
           {numbers}
         </span>
         <code>
-          <Highlighted value={lines.join('\n')} highlights={highlights} />
+          <Highlighted value={lines.join('\n')} highlights={highlights} spans={spans} />
         </code>
       </pre>
       {pages.length > 1 && (
@@ -77,13 +85,13 @@ function Output({ tool }) {
           >
             Previous
           </button>
-          {hit >= 0 && hit !== current && (
+          {hit && hit.page !== current && (
             <button
               type="button"
               className="text-crimson underline"
               onClick={() => {
-                jumping.current = true;
-                setIndex(hit);
+                jumping.current = hit.flag;
+                setIndex(hit.page);
               }}
             >
               Go to flag
