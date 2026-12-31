@@ -1,9 +1,17 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowRight, FileImage, Upload } from 'lucide-react';
+import { ArrowRight, FileImage, Radio, Upload } from 'lucide-react';
+import BrushProgressLoader from './BrushProgressLoader';
+import { POLL_INTERVAL_MS } from '../hooks/useSubmission';
 import CopyButton from './CopyButton';
 import { planePreview } from './resultHelpers';
 import { ROUTES } from '../lib/routes';
+
+const connectionLabels = {
+  sse: 'Live SSE',
+  reconnecting: 'Reconnecting…',
+  polling: `Polling (${POLL_INTERVAL_MS / 1000}s)`,
+};
 
 function Thumbnail({ src, alt, children }) {
   const [failed, setFailed] = useState(null);
@@ -11,7 +19,7 @@ function Thumbnail({ src, alt, children }) {
   return <img src={src} alt={alt} title={alt} onError={() => setFailed(src)} />;
 }
 
-function Capture({ result, id, openPlanes }) {
+function Capture({ result, id, openPlanes, connectionMode }) {
   const { tools, flags, planes, verdict, pending, completed, total, progress } = result;
   const found = tools.filter((tool) => tool.status === 'found');
   const problems = tools.filter((tool) => ['error', 'timeout'].includes(tool.status));
@@ -25,7 +33,7 @@ function Capture({ result, id, openPlanes }) {
   const preview = planePreview(id, planes, 'r_bit_0');
   const complete = !pending && verdict !== 'Analysis failed';
   let seal = verdict;
-  if (complete && captured) seal = 'Captured';
+  if (captured) seal = 'Captured';
   else if (verdict === 'Findings detected') seal = 'Found';
   let tone = 'skipped';
   if (pending || verdict === 'Partial results') tone = 'timeout';
@@ -35,15 +43,25 @@ function Capture({ result, id, openPlanes }) {
 
   return (
     <section className="capture" aria-label="Overall verdict" data-status={tone}>
-      <div className="result-seal" aria-hidden="true">
-        <span>{seal}</span>
-        <small>
-          {sources.length || completed} of {total} tools
-        </small>
-      </div>
+      {pending ? (
+        <BrushProgressLoader completedTools={completed} totalTools={total} progress={progress} size={156} />
+      ) : (
+        <div className="result-seal" aria-hidden="true">
+          <span>{seal}</span>
+          <small>
+            {sources.length || completed} of {total} tools
+          </small>
+        </div>
+      )}
       <div className="min-w-0">
         <h2 aria-live="polite">
           {verdict}
+          {pending && connectionLabels[connectionMode] && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-paper-high px-3 py-1 font-mono text-xs text-ink">
+              <Radio size={14} className={connectionMode === 'sse' ? 'text-green' : 'text-gold'} aria-hidden="true" />
+              {connectionLabels[connectionMode]}
+            </span>
+          )}
           {captured && (
             <span className="result-stamp" data-status="found" aria-hidden="true">
               Captured
@@ -84,7 +102,7 @@ function Capture({ result, id, openPlanes }) {
             </CopyButton>
           </div>
         )}
-        <p className="mt-2.5 text-[13.5px] text-ink-muted">
+        <p className="mt-2.5 text-[13.5px] text-ink-muted" aria-live="polite">
           {sources.length > 0 && (
             <>
               Reported by <code className="text-ink">{sources.map((tool) => tool.name).join(', ')}</code>
@@ -101,14 +119,6 @@ function Capture({ result, id, openPlanes }) {
                 ? tools.length + ' of ' + total + ' tool reports available.'
                 : null}
         </p>
-        {pending && (
-          <progress
-            className="mt-3 h-1.5 w-full accent-crimson"
-            value={progress}
-            max="100"
-            aria-label="Analysis progress"
-          />
-        )}
       </div>
       {preview && (
         <div className="plane-lead">
@@ -124,7 +134,7 @@ function Capture({ result, id, openPlanes }) {
   );
 }
 
-export default function ResultSummary({ result, id, openPlanes }) {
+export default function ResultSummary({ result, id, openPlanes, connectionMode }) {
   const { file, planes } = result;
   const { filename, mime, size, sha256 } = file;
   const { width, height } = planes?.raw.output?.meta || {};
@@ -180,7 +190,7 @@ export default function ResultSummary({ result, id, openPlanes }) {
           </CopyButton>
         </div>
       </header>
-      <Capture result={result} id={id} openPlanes={openPlanes} />
+      <Capture result={result} id={id} openPlanes={openPlanes} connectionMode={connectionMode} />
     </>
   );
 }

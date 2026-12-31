@@ -227,6 +227,7 @@ main:has(> .result-page) {
   .result-head h1 { font-size: 30px; }
   .result-actions .btn { flex: 1; padding-inline: 6px; }
   .capture { padding: 24px; }
+  .capture .enso-loader { justify-self: center; }
   .result-seal, .tab-hint { display: none; }
   .capture h2:not(:has(.result-stamp)) { color: var(--stamp); }
   .capture .result-stamp { display: inline-flex; }

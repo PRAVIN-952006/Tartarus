@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useRef } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { motion as Motion, MotionConfig, useReducedMotion } from 'motion/react';
 import { FlaskConical, Loader2, RefreshCw } from 'lucide-react';
 import { usePageTitle } from '../hooks/usePageTitle';
-import { watchSubmission } from '../hooks/submissionPoll';
+import { useSubmission } from '../hooks/useSubmission';
 import { ROUTES } from '../lib/routes';
 import ResultSummary from '../components/ResultSummary';
 import { FilesPanel, PlanesPanel, ToolsPanel } from '../components/ResultPanels';
@@ -19,7 +19,7 @@ const tabs = [
 ];
 const ease = [0.16, 1, 0.3, 1];
 
-function ResultViews({ id, submission, demo, setDemo }) {
+function ResultViews({ id, submission, connectionMode, demo, setDemo }) {
   const [params, setParams] = useSearchParams();
   const refs = useRef([]);
   const reduced = useReducedMotion();
@@ -59,7 +59,7 @@ function ResultViews({ id, submission, demo, setDemo }) {
           </button>
         </header>
       ) : (
-        <ResultSummary result={result} id={id} openPlanes={openPlanes} />
+        <ResultSummary result={result} id={id} openPlanes={openPlanes} connectionMode={connectionMode} />
       )}
 
       <div className="result-views">
@@ -138,20 +138,8 @@ function ResultViews({ id, submission, demo, setDemo }) {
 
 function Submission({ id, demo }) {
   const [, setParams] = useSearchParams();
-  const [request, setRequest] = useState({ state: 'loading' });
-  const [attempt, setAttempt] = useState(0);
-
-  useEffect(() => {
-    if (demo) return;
-    return watchSubmission(id, (update) => {
-      setRequest((current) => (update.notice ? { ...current, ...update } : update));
-    });
-  }, [id, demo, attempt]);
-
-  function retry() {
-    setRequest({ state: 'loading' });
-    setAttempt((n) => n + 1);
-  }
+  const { submission, fetchState, connectionMode, errorDetail, transientNotice, retry } =
+    useSubmission(id, { enabled: !demo });
 
   function setDemo(enabled) {
     setParams(
@@ -167,30 +155,35 @@ function Submission({ id, demo }) {
     );
   }
 
-  const { state, submission, notice, detail } = request;
-  const expired = state === 'expired';
+  const expired = submission?.status === 'expired';
   const title = expired
     ? 'Submission expired'
-    : state === 'not_found'
+    : fetchState === 'not_found'
       ? 'Submission not found'
       : 'Could not load submission';
 
   return (
     <section className="result-page">
-      {notice && (
+      {transientNotice && (
         <div
           role="status"
           className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-paper-high p-4 text-sm"
         >
-          {notice}
+          {transientNotice}
           <button type="button" className="btn btn-outline btn-sm" onClick={retry}>
             Retry now
           </button>
         </div>
       )}
-      {demo || state === 'loaded' ? (
-        <ResultViews id={id} submission={submission} demo={demo} setDemo={setDemo} />
-      ) : state === 'loading' ? (
+      {demo || (fetchState === 'loaded' && !expired) ? (
+        <ResultViews
+          id={id}
+          submission={submission}
+          connectionMode={connectionMode}
+          demo={demo}
+          setDemo={setDemo}
+        />
+      ) : fetchState === 'loading' ? (
         <p role="status" className="flex items-center gap-3">
           <Loader2 className="text-crimson motion-safe:animate-spin" aria-hidden="true" />
           Loading submission results…
@@ -199,7 +192,7 @@ function Submission({ id, demo }) {
         <div role="alert" className="space-y-4 rounded-2xl bg-paper-raised p-6">
           <h1 className="font-display text-3xl">{title}</h1>
           <p className="text-ink-muted">
-            {expired ? 'Upload the image again to run a new analysis.' : detail}
+            {expired ? 'Upload the image again to run a new analysis.' : errorDetail}
           </p>
           <div className="flex flex-wrap gap-2">
             {!expired && (

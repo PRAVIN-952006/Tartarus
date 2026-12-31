@@ -28,6 +28,11 @@ from app.config import settings
 from app.db.client import connect, disconnect, get_database
 from app.db.repository import SubmissionRepository, ToolResultRepository
 from app.models import Submission, ToolResult, ToolStatus
+from app.services.events import (
+    compute_submission_progress,
+    publish_submission_event,
+    publish_submission_event_sync,
+)
 from app.workers.analyzer_stub import load_stub_analyzers
 
 
@@ -613,6 +618,7 @@ async def process_submission(
     global_time_limit: float | None = None,
     password_decryptor: Callable[[str], str] = _default_decrypt_password,
     attempt_id: str | None = None,
+    event_publisher: Callable[..., Any] = publish_submission_event,
 ) -> Submission | None:
     """Claim a queued submission, run all analyzers safely, and persist each result."""
     submission = await submissions.get(submission_id)
@@ -663,6 +669,21 @@ async def process_submission(
         )
         return submission
 
+    total_planned = len(valid_analyzers)
+
+    async def _emit(event_name: str, payload: dict[str, Any]) -> None:
+        try:
+            maybe_coro = event_publisher(submission.id, event_name, payload)
+            if inspect.isawaitable(maybe_coro):
+                await maybe_coro
+        except Exception as exc:  # noqa: BLE001 - publishing never fails analysis
+            logger.debug(
+                "Event publish failed for %s (%s): %s",
+                submission.id,
+                event_name,
+                exc,
+            )
+
     try:
         resolved_upload_dir = (
             upload_dir if upload_dir is not None else Path(settings.upload_dir)
@@ -671,6 +692,16 @@ async def process_submission(
         if not image_path.is_file():
             logger.error("Uploaded file missing for submission %s", submission.id)
             await submissions.set_status(submission.id, "failed")
+            await _emit(
+                "failed",
+                {
+                    "submission_id": submission.id,
+                    "status": "failed",
+                    "progress": 0,
+                    "completed_tools": 0,
+                    "total_tools": total_planned,
+                },
+            )
             return await submissions.get(submission.id)
 
         password: str | None = None
@@ -684,6 +715,16 @@ async def process_submission(
                     type(exc).__name__,
                 )
                 await submissions.set_status(submission.id, "failed")
+                await _emit(
+                    "failed",
+                    {
+                        "submission_id": submission.id,
+                        "status": "failed",
+                        "progress": 0,
+                        "completed_tools": 0,
+                        "total_tools": total_planned,
+                    },
+                )
                 return await submissions.get(submission.id)
 
         resolved_results_root = (
@@ -713,6 +754,20 @@ async def process_submission(
             for tool_name, saved in saved_by_tool.items()
             if saved.status in {"ok", "skipped"}
         }
+        finished_tool_names: set[str] = set(saved_by_tool.keys())
+        pub_status, init_progress, total_tools = compute_submission_progress(
+            "running", len(finished_tool_names), total_planned
+        )
+        await _emit(
+            "progress",
+            {
+                "submission_id": submission.id,
+                "status": pub_status,
+                "progress": init_progress,
+                "completed_tools": len(finished_tool_names),
+                "total_tools": total_tools,
+            },
+        )
 
         soft_limit = (
             global_time_limit
@@ -804,6 +859,7 @@ async def process_submission(
                     files=[],
                     duration_ms=max(0, duration_ms),
                 )
+            persisted_result = tool_result
             try:
                 await _persist_result(tools, tool_result)
             except (InvalidDocument, OverflowError, UnicodeEncodeError) as exc:
@@ -823,11 +879,51 @@ async def process_submission(
                     duration_ms=max(0, duration_ms),
                 )
                 await _persist_result(tools, fallback)
+                persisted_result = fallback
+
+            finished_tool_names.add(persisted_result.tool)
+            pub_status, progress_pct, total_tools = compute_submission_progress(
+                "running", len(finished_tool_names), total_planned
+            )
+            await _emit(
+                "tool_finished",
+                {
+                    "submission_id": submission.id,
+                    "status": pub_status,
+                    "progress": progress_pct,
+                    "completed_tools": len(finished_tool_names),
+                    "total_tools": total_tools,
+                    "result": persisted_result.model_dump(mode="json"),
+                },
+            )
 
         await submissions.set_status(submission.id, "completed")
+        done_status, done_progress, done_total = compute_submission_progress(
+            "completed", len(finished_tool_names), total_planned
+        )
+        await _emit(
+            "done",
+            {
+                "submission_id": submission.id,
+                "status": done_status,
+                "progress": done_progress,
+                "completed_tools": len(finished_tool_names),
+                "total_tools": done_total,
+            },
+        )
     except Exception:
         logger.exception("Fatal error while processing submission %s", submission.id)
         await submissions.set_status(submission.id, "failed")
+        await _emit(
+            "failed",
+            {
+                "submission_id": submission.id,
+                "status": "failed",
+                "progress": 0,
+                "completed_tools": 0,
+                "total_tools": total_planned,
+            },
+        )
         raise
 
     return await submissions.get(submission.id)
@@ -926,4 +1022,18 @@ def handle_job_failure(
         attempt_id,
         exc_name,
     )
-    asyncio.run(_mark_submission_failed_on_callback(submission_id, attempt_id=attempt_id))
+    marked = asyncio.run(
+        _mark_submission_failed_on_callback(submission_id, attempt_id=attempt_id)
+    )
+    if marked:
+        publish_submission_event_sync(
+            submission_id,
+            "failed",
+            {
+                "submission_id": submission_id,
+                "status": "failed",
+                "progress": 0,
+                "completed_tools": 0,
+                "total_tools": 0,
+            },
+        )
