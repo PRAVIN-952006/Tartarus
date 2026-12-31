@@ -22,10 +22,14 @@ PublicSubmissionStatus = Literal["queued", "running", "done", "failed", "expired
 
 
 class SubmissionStatusResponse(BaseModel):
-    """Status, progress percentage, and completed tool results for one submission."""
+    """Status and results, with file metadata only while the submission is available."""
 
     submission_id: str
     status: PublicSubmissionStatus
+    filename: str | None = None
+    mime: str | None = None
+    size: int | None = None
+    sha256: str | None = None
     progress: int = Field(ge=0, le=100)
     completed_tools: int = Field(ge=0)
     total_tools: int = Field(ge=0)
@@ -99,7 +103,11 @@ def _collect_allowed_artifacts(results: list[ToolResult]) -> set[str]:
     return allowed
 
 
-@router.get("/submissions/{submission_id}", response_model=SubmissionStatusResponse)
+@router.get(
+    "/submissions/{submission_id}",
+    response_model=SubmissionStatusResponse,
+    response_model_exclude_none=True,
+)
 async def get_submission_status(
     submission_id: str,
     submissions: Annotated[SubmissionRepository, Depends(get_submission_repository)],
@@ -124,23 +132,18 @@ async def get_submission_status(
     finished_tools = len({result.tool for result in results})
     total_tools = max(submission.planned_analyzers, finished_tools)
 
-    if submission.status == "completed":
-        return SubmissionStatusResponse(
-            submission_id=submission.id,
-            status="done",
-            progress=100,
-            completed_tools=finished_tools,
-            total_tools=total_tools,
-            results=results,
-        )
-
-    progress = 0
-    if submission.status == "running" and submission.planned_analyzers > 0:
+    status = "done" if submission.status == "completed" else submission.status
+    progress = 100 if status == "done" else 0
+    if status == "running" and submission.planned_analyzers > 0:
         progress = min(99, (100 * finished_tools) // submission.planned_analyzers)
 
     return SubmissionStatusResponse(
         submission_id=submission.id,
-        status=submission.status,
+        status=status,
+        filename=submission.filename,
+        mime=submission.mime,
+        size=submission.size,
+        sha256=submission.sha256,
         progress=progress,
         completed_tools=finished_tools,
         total_tools=total_tools,

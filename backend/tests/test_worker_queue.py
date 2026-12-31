@@ -792,7 +792,7 @@ def test_enqueue_submission_job_id_valid_in_real_rq() -> None:
 
 
 def test_get_submission_status_api_states_and_progress(tmp_path: Path) -> None:
-    sub = _make_submission(tmp_path, submission_id="sub-api")
+    sub = _make_submission(tmp_path, submission_id="sub-api", encrypted_password="private")
     sub_repo = InMemorySubmissionRepo([sub])
     tool_repo = InMemoryToolResultRepo()
 
@@ -841,7 +841,25 @@ def test_get_submission_status_api_states_and_progress(tmp_path: Path) -> None:
     assert r3.json()["status"] == "done"
     assert r3.json()["progress"] == 100
 
-    # Past expires_at -> mapped to "expired" and hides results before TTL reaper deletes doc
+    # Shared links need the same file details before, during and after analysis.
+    sub.status = "failed"
+    failed = client.get("/api/submissions/sub-api")
+    assert failed.json()["status"] == "failed"
+    metadata = {
+        "filename": sub.filename,
+        "mime": sub.mime,
+        "size": sub.size,
+        "sha256": sub.sha256,
+    }
+    for response in (r1, r2, r3, failed):
+        body = response.json()
+        assert {key: body[key] for key in metadata} == metadata
+        assert {"encrypted_password", "options", "options_hash"}.isdisjoint(body)
+
+    # Hide file details and results both at expiry and after an explicit status change.
+    sub.status = "expired"
+    expired = client.get("/api/submissions/sub-api").json()
+    sub.status = "completed"
     sub.expires_at = datetime.now(UTC) - timedelta(seconds=1)
     r4 = client.get("/api/submissions/sub-api")
     assert r4.status_code == 200
@@ -851,6 +869,8 @@ def test_get_submission_status_api_states_and_progress(tmp_path: Path) -> None:
     assert body4["completed_tools"] == 0
     assert body4["total_tools"] == 0
     assert body4["results"] == []
+    assert metadata.keys().isdisjoint(body4)
+    assert expired == body4
 
 
 def test_process_submission_runs_merged_file_size_analyzer_end_to_end(
