@@ -129,14 +129,16 @@ function PlaneTile({
       <button
         type="button"
         onClick={(e) => onSelect(plane, e.currentTarget)}
-        aria-label={
-          compareMode
-            ? `${isSelected ? `Deselect ${plane.title} (Slot ${compareSlot})` : `Select ${plane.title} to compare`}`
-            : `Inspect ${plane.title}`
-        }
         aria-pressed={compareMode ? isSelected : undefined}
         className="flex flex-1 flex-col text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-crimson"
       >
+        <span className="sr-only">
+          {compareMode
+            ? isSelected
+              ? `Deselect ${plane.title} (Slot ${compareSlot})`
+              : `Select ${plane.title} to compare`
+            : `Inspect ${plane.title}`}
+        </span>
         <div className="relative aspect-[7/5] w-full overflow-hidden bg-paper-high">
           {!plane.available ? (
             <div className="flex h-full w-full flex-col items-center justify-center gap-1 p-2 text-center text-ink-muted">
@@ -158,7 +160,7 @@ function PlaneTile({
               <img
                 key={`${plane.key}-${retryCount}`}
                 src={imgSrc}
-                alt={plane.title}
+                alt=""
                 loading="lazy"
                 decoding="async"
                 onLoad={() => {
