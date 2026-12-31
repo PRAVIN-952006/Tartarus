@@ -851,4 +851,63 @@ describe('useSubmission hook lifecycle', () => {
 
     harness.unmount();
   });
+
+  it('ignores stale delayed 404 error body after switching submission IDs', async () => {
+    let resolve404Body;
+    let resolveSubB;
+
+    globalThis.fetch = async (url) => {
+      if (url === '/api/submissions/sub-old-404') {
+        return {
+          ok: false,
+          status: 404,
+          json() {
+            return new Promise((resolve) => {
+              resolve404Body = resolve;
+            });
+          },
+        };
+      }
+      if (url === '/api/submissions/sub-new') {
+        return new Promise((resolve) => {
+          resolveSubB = resolve;
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const harness = createHookHarness(useSubmission, ['sub-old-404']);
+    await env.flushMicrotasks();
+    assert.equal(harness.current.fetchState, 'loading');
+
+    // Switch to a new submission while the old 404 error body is still pending.
+    harness.rerender('sub-new');
+    await env.flushMicrotasks();
+    assert.equal(harness.current.fetchState, 'loading');
+
+    // Now the stale 404 body settles -> must NOT overwrite the new submission's loading state.
+    resolve404Body({ detail: 'Submission not found.' });
+    await env.flushMicrotasks();
+    assert.equal(harness.current.fetchState, 'loading');
+    assert.equal(harness.current.errorDetail, '');
+
+    // Once the new submission's own response arrives, it loads normally.
+    resolveSubB(
+      makeJsonResponse({
+        submission_id: 'sub-new',
+        status: 'running',
+        progress: 25,
+        completed_tools: 1,
+        total_tools: 4,
+        results: [{ tool: 'exif', status: 'ok', summary: 'EXIF', duration_ms: 10 }],
+      }),
+    );
+    await env.flushMicrotasks();
+
+    assert.equal(harness.current.fetchState, 'loaded');
+    assert.equal(harness.current.submission?.submission_id, 'sub-new');
+    assert.equal(harness.current.connectionMode, 'sse');
+
+    harness.unmount();
+  });
 });

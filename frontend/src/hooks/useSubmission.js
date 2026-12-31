@@ -439,6 +439,7 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
           } catch {
             // Keep default HTTP error text when response is not JSON.
           }
+          if (disposed || paused || activeController !== controller) return;
 
           if (isTransientHttpStatus(res.status)) {
             handleTransientFailure(detail);
