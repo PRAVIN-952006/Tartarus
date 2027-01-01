@@ -1037,6 +1037,123 @@ class ArchiveAndStreamCarvingTests(unittest.TestCase):
         for name in names:
             self.assertLessEqual(len(name), 200)
 
+    def test_gzip_64k_boundary_preserves_second_member_without_second_signature(self):
+        prefix = make_png()
+        second = b"second-member-payload"
+        for first_len in (65_536, 65_537, 80_000):
+            first = b"A" * first_len
+            concat_gz = gzip.compress(first) + gzip.compress(second)
+
+            with self.subTest(mode="nested_in_tar", first_len=first_len):
+                self.results = self.root / f"gz-tar-{first_len}"
+                outer_tar = make_tar([("multi.gz", concat_gz)])
+                sigs = [(len(prefix), "POSIX tar archive")]
+                result = self.run_mocked(prefix + outer_tar, MockCommands(extra_signatures=sigs))
+                self.assertEqual(result.status, "found", result.summary)
+                recovered = self.recovered_bytes(result)
+                self.assertIn(first, recovered)
+                self.assertIn(second, recovered)
+
+            with self.subTest(mode="top_level_single_sig", first_len=first_len):
+                self.results = self.root / f"gz-top-{first_len}"
+                sigs = [(len(prefix), "gzip compressed data")]
+                result = self.run_mocked(prefix + concat_gz, MockCommands(extra_signatures=sigs))
+                self.assertEqual(result.status, "found", result.summary)
+                recovered = self.recovered_bytes(result)
+                self.assertIn(first, recovered)
+                self.assertIn(second, recovered)
+
+    def test_split_tar_reconstructed_across_concatenated_gzip_bz2_and_xz(self):
+        prefix = make_png()
+        secret = b"TARTARUS{split_tar_reconstructed}"
+        tar_bytes = make_tar([("dir/flag.txt", secret)])
+        self.assertGreater(len(tar_bytes), 600)
+        part1, part2 = tar_bytes[:600], tar_bytes[600:]
+        cases = [
+            ("gzip", gzip.compress(part1) + gzip.compress(part2), "gzip compressed data", "split.tar.gz"),
+            ("bz2", bz2.compress(part1) + bz2.compress(part2), "bzip2 compressed data", "split.tar.bz2"),
+            (
+                "xz",
+                lzma.compress(part1, format=lzma.FORMAT_XZ)
+                + lzma.compress(part2, format=lzma.FORMAT_XZ),
+                "xz compressed data",
+                "split.tar.xz",
+            ),
+        ]
+        for kind, payload, desc, member_name in cases:
+            with self.subTest(mode="top_level", kind=kind):
+                self.results = self.root / f"split-top-{kind}"
+                sigs = [(len(prefix), desc)]
+                result = self.run_mocked(prefix + payload, MockCommands(extra_signatures=sigs))
+                self.assertEqual(result.status, "found", result.summary)
+                recovered = self.recovered_bytes(result)
+                self.assertIn(secret, recovered)
+                self.assertIn(part1, recovered)
+                self.assertIn(part2, recovered)
+
+            with self.subTest(mode="nested_in_tar", kind=kind):
+                self.results = self.root / f"split-nested-{kind}"
+                outer_tar = make_tar([(member_name, payload)])
+                sigs = [(len(prefix), "POSIX tar archive")]
+                result = self.run_mocked(prefix + outer_tar, MockCommands(extra_signatures=sigs))
+                self.assertEqual(result.status, "found", result.summary)
+                recovered = self.recovered_bytes(result)
+                self.assertIn(secret, recovered)
+                self.assertIn(part1, recovered)
+                self.assertIn(part2, recovered)
+
+    def test_foremost_recomputes_remaining_deadline_after_slow_audit(self):
+        # Case 1: Slow audit consumes almost the whole budget; carving gets only remaining time.
+        now = [100.0]
+        seen_timeouts: list[tuple[str, float]] = []
+        base_mock = MockCommands([("00000001.txt", 10, b"payload")])
+
+        def slow_audit_runner(argv, cwd, timeout, **kwargs):
+            if argv[0] == "binwalk":
+                seen_timeouts.append(("binwalk", timeout))
+                return base_mock(argv, cwd, timeout, **kwargs)
+            if "-w" in argv:
+                seen_timeouts.append(("audit", timeout))
+                now[0] = 158.5  # 1.5s left before deadline at 160.0
+                return base_mock(argv, cwd, timeout, **kwargs)
+            seen_timeouts.append(("carve", timeout))
+            return base_mock(argv, cwd, timeout, **kwargs)
+
+        with (
+            patch("app.analyzers.carving.time.monotonic", side_effect=lambda: now[0]),
+            patch("app.analyzers.carving.run_tool", side_effect=slow_audit_runner),
+        ):
+            result = CarvingAnalyzer().run(self.context(make_png()))
+        self.assertEqual(result.status, "found", result.summary)
+        self.assertEqual([step for step, _ in seen_timeouts], ["binwalk", "audit", "carve"])
+        self.assertAlmostEqual(seen_timeouts[1][1], 15.0)
+        self.assertAlmostEqual(seen_timeouts[2][1], 1.5)
+
+        # Case 2: Slow audit exhausts deadline; carving pass is skipped and returns timeout.
+        self.results = self.root / "foremost-audit-exhausted"
+        now[0] = 100.0
+        seen_steps: list[str] = []
+
+        def exhausting_audit_runner(argv, cwd, timeout, **kwargs):
+            if argv[0] == "binwalk":
+                seen_steps.append("binwalk")
+                return base_mock(argv, cwd, timeout, **kwargs)
+            if "-w" in argv:
+                seen_steps.append("audit")
+                now[0] = 160.5  # past deadline at 160.0
+                return base_mock(argv, cwd, timeout, **kwargs)
+            seen_steps.append("carve")
+            return base_mock(argv, cwd, timeout, **kwargs)
+
+        with (
+            patch("app.analyzers.carving.time.monotonic", side_effect=lambda: now[0]),
+            patch("app.analyzers.carving.run_tool", side_effect=exhausting_audit_runner),
+        ):
+            result = CarvingAnalyzer().run(self.context(make_png()))
+        self.assertEqual(result.status, "timeout", result.summary)
+        self.assertEqual(seen_steps, ["binwalk", "audit"])
+        self.assert_no_artifacts()
+
 
 if __name__ == "__main__":
     unittest.main()

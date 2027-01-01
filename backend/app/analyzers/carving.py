@@ -392,9 +392,6 @@ class _BoundedDecompressStream:
                 if out:
                     self._buffer.extend(out)
                 if self._decoder.eof:
-                    flushed = self._decoder.flush()
-                    if flushed:
-                        self._buffer.extend(flushed)
                     self._eof = True
             else:
                 if self._decoder.eof:
@@ -661,6 +658,31 @@ def extract_tar(source: Path, artifacts: Artifacts, depth: int = 1) -> int:
     return height
 
 
+def _reconstruct_concatenated(
+    member_paths: list[Path],
+    work_dir: Path,
+    budget: Budget,
+) -> Path:
+    """Reconstruct a concatenated multi-member stream into a bounded temp file."""
+    fd, raw_path = tempfile.mkstemp(prefix=".concat-", dir=work_dir)
+    combined = Path(raw_path)
+    written = 0
+    try:
+        with os.fdopen(fd, "wb") as out:
+            for member_path in member_paths:
+                with member_path.open("rb") as src:
+                    while chunk := src.read(_CHUNK):
+                        budget.check_deadline()
+                        written += len(chunk)
+                        if written > _MAX_FILE:
+                            raise UnsafeCarving("Extraction byte limit exceeded")
+                        out.write(chunk)
+    except BaseException:
+        combined.unlink(missing_ok=True)
+        raise
+    return combined
+
+
 def extract_compressed_stream(
     raw_stream,
     kind: str,
@@ -678,28 +700,69 @@ def extract_compressed_stream(
         raise UnsafeCarving("Archive nesting depth limit exceeded")
     start_pos = int(raw_stream.tell())
     pos = start_pos
-    max_height = 1
+    member_paths: list[Path] = []
     while True:
         raw_stream.seek(pos)
         artifacts.budget.check_deadline()
         bounded = _BoundedDecompressStream(raw_stream, kind, artifacts.budget)
         path = artifacts.add(bounded, output_name, tool)
+        member_paths.append(path)
         member_end = int(raw_stream.tell()) - bounded.unused_bytes
         if member_end <= pos:
             break
         pos = member_end
-        nested_kind = detect_archive_kind(path)
-        if nested_kind is not None:
-            max_height = max(
-                max_height,
-                1 + extract_archive(
-                    path, artifacts, depth + 1, kind=nested_kind, original_name=output_name
-                ),
-            )
         raw_stream.seek(pos)
         peek = raw_stream.read(12)
         if not peek or not validate_stream_magic(peek, 0, kind):
             break
+
+    max_height = 1
+    if len(member_paths) == 1:
+        nested_kind = detect_archive_kind(member_paths[0])
+        if nested_kind is not None:
+            max_height = max(
+                max_height,
+                1 + extract_archive(
+                    member_paths[0],
+                    artifacts,
+                    depth + 1,
+                    kind=nested_kind,
+                    original_name=output_name,
+                ),
+            )
+    elif len(member_paths) > 1:
+        combined = _reconstruct_concatenated(
+            member_paths, artifacts.stage.parent, artifacts.budget
+        )
+        try:
+            combined_kind = detect_archive_kind(combined)
+            if combined_kind is not None:
+                max_height = max(
+                    max_height,
+                    1 + extract_archive(
+                        combined,
+                        artifacts,
+                        depth + 1,
+                        kind=combined_kind,
+                        original_name=output_name,
+                    ),
+                )
+            else:
+                for member_path in member_paths:
+                    nested_kind = detect_archive_kind(member_path)
+                    if nested_kind is not None:
+                        max_height = max(
+                            max_height,
+                            1 + extract_archive(
+                                member_path,
+                                artifacts,
+                                depth + 1,
+                                kind=nested_kind,
+                                original_name=output_name,
+                            ),
+                        )
+        finally:
+            combined.unlink(missing_ok=True)
     return max_height, pos - start_pos
 
 
@@ -787,7 +850,14 @@ def inspect_foremost(directory: Path, expected: dict[str, int]) -> list[tuple[Pa
     return sorted(found, key=lambda item: (item[1], item[0].name))
 
 
-def foremost_scan(source: Path, work: Path, timeout: float) -> list[tuple[Path, int]]:
+def _remaining_timeout(deadline: float, cap: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Carving time budget exceeded")
+    return min(cap, remaining)
+
+
+def foremost_scan(source: Path, work: Path, deadline: float) -> list[tuple[Path, int]]:
     """Audit first, then carve with OS file-size limits derived from file count.
 
     Foremost writes raw slices (does not expand ZIP members). Its deterministic
@@ -799,7 +869,7 @@ def foremost_scan(source: Path, work: Path, timeout: float) -> list[tuple[Path, 
     preflight = run_tool(
         ["prlimit", f"--fsize={_AUDIT_LIMIT}:{_AUDIT_LIMIT}", "--", *args,
          "-o", str(audit), "-w"],
-        cwd=work, timeout=timeout,
+        cwd=work, timeout=_remaining_timeout(deadline, 15.0),
     )
     check_tool(preflight, "Foremost audit")
     expected = parse_audit(audit / "audit.txt", preflight=True)
@@ -809,7 +879,7 @@ def foremost_scan(source: Path, work: Path, timeout: float) -> list[tuple[Path, 
     per_file = min(_MAX_FILE, _MAX_TOTAL // len(expected))
     result = run_tool(
         ["prlimit", f"--fsize={per_file}:{per_file}", "--", *args, "-o", str(carved)],
-        cwd=work, timeout=timeout,
+        cwd=work, timeout=_remaining_timeout(deadline, 15.0),
     )
     check_tool(result, "Foremost carving")
     actual = parse_audit(carved / "audit.txt")
@@ -873,7 +943,11 @@ class CarvingAnalyzer(BaseAnalyzer):
                 source = work / "image.bin"
                 source.write_bytes(data)
                 source.chmod(0o400)
-                scan = run_tool(["binwalk", str(source)], cwd=work, timeout=12.0)
+                scan = run_tool(
+                    ["binwalk", str(source)],
+                    cwd=work,
+                    timeout=_remaining_timeout(deadline, 12.0),
+                )
                 check_tool(scan, "Binwalk")
                 signatures = parse_signatures(scan.stdout, len(data))
                 stage_output = "DECIMAL      HEXADECIMAL      DESCRIPTION\n"
@@ -926,8 +1000,7 @@ class CarvingAnalyzer(BaseAnalyzer):
                             covered_spans.append((offset, offset + consumed))
 
                 artifacts.budget.check_deadline()
-                remaining = max(0.1, deadline - time.monotonic())
-                for path, offset in foremost_scan(source, work, min(15.0, remaining)):
+                for path, offset in foremost_scan(source, work, deadline):
                     if is_image_self_match(path, offset, data):
                         continue
                     with path.open("rb") as stream:
