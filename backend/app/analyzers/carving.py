@@ -284,23 +284,35 @@ def binwalk_archive_offsets(
     return sorted(found, key=lambda item: item[0])
 
 
+def detect_archive_kind_stream(raw_stream) -> str | None:
+    """Detect whether a seekable stream is a supported nested archive or stream."""
+    raw_stream.seek(0)
+    head = raw_stream.read(512)
+    try:
+        if head.startswith(_ZIP_START):
+            raw_stream.seek(0)
+            if zipfile.is_zipfile(raw_stream):
+                return "zip"
+        if validate_stream_magic(head, 0, "xz"):
+            return "xz"
+        if validate_stream_magic(head, 0, "gzip"):
+            return "gzip"
+        if validate_stream_magic(head, 0, "bz2"):
+            return "bz2"
+        if is_valid_tar_header(head, 0):
+            return "tar"
+        raw_stream.seek(0)
+        if zipfile.is_zipfile(raw_stream):
+            return "zip"
+        return None
+    finally:
+        raw_stream.seek(0)
+
+
 def detect_archive_kind(path: Path) -> str | None:
     """Detect whether an extracted file is a supported nested archive or stream."""
     with path.open("rb") as stream:
-        head = stream.read(512)
-    if head.startswith(_ZIP_START) and zipfile.is_zipfile(path):
-        return "zip"
-    if validate_stream_magic(head, 0, "xz"):
-        return "xz"
-    if validate_stream_magic(head, 0, "gzip"):
-        return "gzip"
-    if validate_stream_magic(head, 0, "bz2"):
-        return "bz2"
-    if is_valid_tar_header(head, 0):
-        return "tar"
-    if zipfile.is_zipfile(path):
-        return "zip"
-    return None
+        return detect_archive_kind_stream(stream)
 
 
 def _disambiguate_name(name: str, used: set[str], max_len: int = 200) -> str:
@@ -493,11 +505,21 @@ def zip_ranges(data: bytes):
         outer_end = finish
 
 
-def check_zip_directory(source: Path, budget: Budget) -> None:
+def _stream_sha256(raw_stream, budget: Budget) -> str:
+    """Hash a seekable stream in bounded chunks while checking the deadline."""
+    raw_stream.seek(0)
+    hasher = hashlib.sha256()
+    while chunk := raw_stream.read(_CHUNK):
+        budget.check_deadline()
+        hasher.update(chunk)
+    raw_stream.seek(0)
+    return hasher.hexdigest()
+
+
+def check_zip_directory_stream(raw_stream, total_size: int, budget: Budget) -> None:
     """Reject excessive central directories before ZipFile allocates member objects."""
-    with source.open("rb") as stream:
-        stream.seek(max(0, source.stat().st_size - 65_557))
-        tail = stream.read(65_557)
+    raw_stream.seek(max(0, total_size - 65_557))
+    tail = raw_stream.read(65_557)
     end = tail.rfind(_ZIP_END)
     if end < 0 or end + 22 > len(tail):
         raise UnsafeCarving("Missing ZIP end record")
@@ -508,6 +530,12 @@ def check_zip_directory(source: Path, budget: Budget) -> None:
         raise UnsafeCarving("Multi-volume or ZIP64 archives are unsupported")
     if entries + budget.entries > budget.file_limit or size > _MAX_CENTRAL_DIRECTORY:
         raise UnsafeCarving("ZIP central directory exceeds metadata limits")
+
+
+def check_zip_directory(source: Path, budget: Budget) -> None:
+    """Reject excessive central directories before ZipFile allocates member objects."""
+    with source.open("rb") as stream:
+        check_zip_directory_stream(stream, source.stat().st_size, budget)
 
 
 def validate_members(archive: zipfile.ZipFile, budget: Budget) -> list[zipfile.ZipInfo]:
@@ -544,13 +572,12 @@ def validate_members(archive: zipfile.ZipFile, budget: Budget) -> list[zipfile.Z
     return infos
 
 
-def extract_zip(source: Path, artifacts: Artifacts, depth: int = 1) -> int:
-    """Expand each ZIP digest once; return its maximum archive subtree height."""
+def extract_zip_stream(raw_stream, total_size: int, artifacts: Artifacts, depth: int = 1) -> int:
+    """Expand each seekable ZIP stream digest once; return its subtree height."""
     if depth > _MAX_DEPTH:
         raise UnsafeCarving("ZIP nesting depth limit exceeded")
     artifacts.budget.check_deadline()
-    with source.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    digest = _stream_sha256(raw_stream, artifacts.budget)
     cached_height = artifacts.expanded.get(digest)
     if cached_height is not None:
         # A previously expanded archive may now occur deeper in another archive.
@@ -558,9 +585,10 @@ def extract_zip(source: Path, artifacts: Artifacts, depth: int = 1) -> int:
             raise UnsafeCarving("ZIP nesting depth limit exceeded")
         return cached_height
 
-    check_zip_directory(source, artifacts.budget)
+    check_zip_directory_stream(raw_stream, total_size, artifacts.budget)
+    raw_stream.seek(0)
     height = 1
-    with zipfile.ZipFile(source) as archive:
+    with zipfile.ZipFile(raw_stream) as archive:
         members = validate_members(archive, artifacts.budget)
         for info in members:
             artifacts.budget.entry()
@@ -579,6 +607,12 @@ def extract_zip(source: Path, artifacts: Artifacts, depth: int = 1) -> int:
     # Cache only after validation and all recursive extraction have succeeded.
     artifacts.expanded[digest] = height
     return height
+
+
+def extract_zip(source: Path, artifacts: Artifacts, depth: int = 1) -> int:
+    """Expand each ZIP digest once; return its maximum archive subtree height."""
+    with source.open("rb") as stream:
+        return extract_zip_stream(stream, source.stat().st_size, artifacts, depth)
 
 
 def extract_tar_stream(
@@ -658,29 +692,214 @@ def extract_tar(source: Path, artifacts: Artifacts, depth: int = 1) -> int:
     return height
 
 
-def _reconstruct_concatenated(
-    member_paths: list[Path],
-    work_dir: Path,
-    budget: Budget,
-) -> Path:
-    """Reconstruct a concatenated multi-member stream into a bounded temp file."""
-    fd, raw_path = tempfile.mkstemp(prefix=".concat-", dir=work_dir)
-    combined = Path(raw_path)
-    written = 0
-    try:
-        with os.fdopen(fd, "wb") as out:
-            for member_path in member_paths:
-                with member_path.open("rb") as src:
-                    while chunk := src.read(_CHUNK):
+class _ConcatStream(io.IOBase):
+    """Seekable read-only virtual stream over staged member files (zero disk writes)."""
+
+    def __init__(self, paths: list[Path], budget: Budget) -> None:
+        self._budget = budget
+        self._paths: list[Path] = []
+        self._sizes: list[int] = []
+        self._starts: list[int] = []
+        offset = 0
+        for member_path in paths:
+            size = member_path.stat().st_size
+            if size <= 0:
+                continue
+            self._paths.append(member_path)
+            self._sizes.append(size)
+            self._starts.append(offset)
+            offset += size
+        self._total_size = offset
+        self._pos = 0
+        self._current_index = -1
+        self._current_file = None
+
+    @property
+    def total_size(self) -> int:
+        return self._total_size
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def writable(self) -> bool:
+        return False
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_SET:
+            target = offset
+        elif whence == io.SEEK_CUR:
+            target = self._pos + offset
+        elif whence == io.SEEK_END:
+            target = self._total_size + offset
+        else:
+            raise ValueError(f"Unsupported whence: {whence}")
+        if target < 0:
+            raise OSError("Negative seek position")
+        self._pos = target
+        return self._pos
+
+    def _open_member(self, index: int):
+        if self._current_index != index:
+            if self._current_file is not None:
+                self._current_file.close()
+                self._current_file = None
+            self._current_file = self._paths[index].open("rb")
+            self._current_index = index
+        return self._current_file
+
+    def _member_index_for_pos(self, pos: int) -> int:
+        lo, hi = 0, len(self._starts)
+        while lo + 1 < hi:
+            mid = (lo + hi) // 2
+            if self._starts[mid] <= pos:
+                lo = mid
+            else:
+                hi = mid
+        return lo
+
+    def read(self, size: int = -1) -> bytes:
+        self._budget.check_deadline()
+        if self._pos >= self._total_size or size == 0:
+            return b""
+        remaining = (
+            self._total_size - self._pos
+            if size is None or size < 0
+            else min(size, self._total_size - self._pos)
+        )
+        chunks: list[bytes] = []
+        while remaining > 0 and self._pos < self._total_size:
+            self._budget.check_deadline()
+            idx = self._member_index_for_pos(self._pos)
+            member_offset = self._pos - self._starts[idx]
+            member_avail = self._sizes[idx] - member_offset
+            to_read = min(remaining, member_avail, _CHUNK)
+            fh = self._open_member(idx)
+            fh.seek(member_offset)
+            data = fh.read(to_read)
+            if not data:
+                break
+            chunks.append(data)
+            self._pos += len(data)
+            remaining -= len(data)
+        return b"".join(chunks)
+
+    def read1(self, size: int = -1) -> bytes:
+        return self.read(size)
+
+    def close(self) -> None:
+        if self._current_file is not None:
+            self._current_file.close()
+            self._current_file = None
+        self._current_index = -1
+        super().close()
+
+
+def _is_complete_archive(path: Path, budget: Budget) -> str | None:
+    """Return 'zip' or 'tar' only when path is a complete standalone archive."""
+    budget.check_deadline()
+    file_size = path.stat().st_size
+    if file_size == 0:
+        return None
+    with path.open("rb") as stream:
+        head = stream.read(512)
+        if head.startswith((_ZIP_START, _ZIP_END)):
+            stream.seek(0)
+            if zipfile.is_zipfile(stream):
+                try:
+                    check_zip_directory_stream(stream, file_size, budget)
+                    stream.seek(0)
+                    with zipfile.ZipFile(stream) as archive:
+                        for info in archive.infolist():
+                            budget.check_deadline()
+                            if info.header_offset < 0 or info.header_offset + 4 > file_size:
+                                return None
+                            stream.seek(info.header_offset)
+                            if stream.read(4) != _ZIP_START:
+                                return None
+                    return "zip"
+                except (zipfile.BadZipFile, OSError, EOFError, struct.error):
+                    return None
+        if is_valid_tar_header(head, 0):
+            if file_size < 1024 or file_size % 512 != 0:
+                return None
+            stream.seek(0)
+            try:
+                member_count = 0
+                with tarfile.open(fileobj=stream, mode="r:") as archive:
+                    while (member := archive.next()) is not None:
                         budget.check_deadline()
-                        written += len(chunk)
-                        if written > _MAX_FILE:
-                            raise UnsafeCarving("Extraction byte limit exceeded")
-                        out.write(chunk)
-    except BaseException:
-        combined.unlink(missing_ok=True)
-        raise
-    return combined
+                        member_count += 1
+                        if member_count > _MAX_FILES:
+                            raise UnsafeCarving("Archive file count limit exceeded")
+                        archive.members.clear()
+                        if member.size < 0:
+                            return None
+                        padded_end = member.offset_data + ((member.size + 511) // 512) * 512
+                        if padded_end > file_size:
+                            return None
+                    eof_offset = int(archive.offset)
+                if member_count == 0 or eof_offset + 512 > file_size:
+                    return None
+                stream.seek(eof_offset)
+                if stream.read(512) != b"\x00" * 512:
+                    return None
+                return "tar"
+            except (tarfile.TarError, OSError, EOFError):
+                return None
+    return None
+
+
+def extract_archive_stream(
+    raw_stream,
+    total_size: int,
+    artifacts: Artifacts,
+    depth: int = 1,
+    *,
+    kind: str | None = None,
+    original_name: str = "",
+) -> int:
+    """Dispatch a seekable archive or compressed stream through unified budgets."""
+    archive_kind = kind or detect_archive_kind_stream(raw_stream)
+    if archive_kind == "zip":
+        return extract_zip_stream(raw_stream, total_size, artifacts, depth)
+    if archive_kind == "tar":
+        if depth > _MAX_DEPTH:
+            raise UnsafeCarving("Archive nesting depth limit exceeded")
+        artifacts.budget.check_deadline()
+        digest = _stream_sha256(raw_stream, artifacts.budget)
+        cached_height = artifacts.expanded.get(digest)
+        if cached_height is not None:
+            if depth + cached_height - 1 > _MAX_DEPTH:
+                raise UnsafeCarving("Archive nesting depth limit exceeded")
+            return cached_height
+        raw_stream.seek(0)
+        height, _ = extract_tar_stream(raw_stream, artifacts, tool="tarfile", depth=depth)
+        artifacts.expanded[digest] = height
+        return height
+    if archive_kind in ("gzip", "bz2", "xz"):
+        if depth > _MAX_DEPTH:
+            raise UnsafeCarving("Archive nesting depth limit exceeded")
+        artifacts.budget.check_deadline()
+        digest = _stream_sha256(raw_stream, artifacts.budget)
+        cached_height = artifacts.expanded.get(digest)
+        if cached_height is not None:
+            if depth + cached_height - 1 > _MAX_DEPTH:
+                raise UnsafeCarving("Archive nesting depth limit exceeded")
+            return cached_height
+        raw_stream.seek(0)
+        out_name = _decompressed_name(original_name or "archive", archive_kind)
+        height, _ = extract_compressed_stream(
+            raw_stream, archive_kind, artifacts, output_name=out_name, tool=archive_kind, depth=depth
+        )
+        artifacts.expanded[digest] = height
+        return height
+    return 0
 
 
 def extract_compressed_stream(
@@ -731,38 +950,53 @@ def extract_compressed_stream(
                 ),
             )
     elif len(member_paths) > 1:
-        combined = _reconstruct_concatenated(
-            member_paths, artifacts.stage.parent, artifacts.budget
-        )
-        try:
-            combined_kind = detect_archive_kind(combined)
-            if combined_kind is not None:
-                max_height = max(
-                    max_height,
-                    1 + extract_archive(
-                        combined,
-                        artifacts,
-                        depth + 1,
-                        kind=combined_kind,
-                        original_name=output_name,
-                    ),
-                )
-            else:
-                for member_path in member_paths:
-                    nested_kind = detect_archive_kind(member_path)
-                    if nested_kind is not None:
-                        max_height = max(
-                            max_height,
-                            1 + extract_archive(
-                                member_path,
-                                artifacts,
-                                depth + 1,
-                                kind=nested_kind,
-                                original_name=output_name,
-                            ),
-                        )
-        finally:
-            combined.unlink(missing_ok=True)
+        complete_kinds = [
+            _is_complete_archive(member_path, artifacts.budget)
+            for member_path in member_paths
+        ]
+        if any(member_kind is not None for member_kind in complete_kinds):
+            for member_path, complete_kind in zip(member_paths, complete_kinds, strict=True):
+                nested_kind = complete_kind or detect_archive_kind(member_path)
+                if nested_kind is not None:
+                    max_height = max(
+                        max_height,
+                        1 + extract_archive(
+                            member_path,
+                            artifacts,
+                            depth + 1,
+                            kind=nested_kind,
+                            original_name=output_name,
+                        ),
+                    )
+        else:
+            with _ConcatStream(member_paths, artifacts.budget) as combined:
+                combined_kind = detect_archive_kind_stream(combined)
+                if combined_kind is not None:
+                    max_height = max(
+                        max_height,
+                        1 + extract_archive_stream(
+                            combined,
+                            combined.total_size,
+                            artifacts,
+                            depth + 1,
+                            kind=combined_kind,
+                            original_name=output_name,
+                        ),
+                    )
+                else:
+                    for member_path in member_paths:
+                        nested_kind = detect_archive_kind(member_path)
+                        if nested_kind is not None:
+                            max_height = max(
+                                max_height,
+                                1 + extract_archive(
+                                    member_path,
+                                    artifacts,
+                                    depth + 1,
+                                    kind=nested_kind,
+                                    original_name=output_name,
+                                ),
+                            )
     return max_height, pos - start_pos
 
 

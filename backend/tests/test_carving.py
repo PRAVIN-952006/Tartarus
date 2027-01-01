@@ -1155,5 +1155,161 @@ class ArchiveAndStreamCarvingTests(unittest.TestCase):
         self.assert_no_artifacts()
 
 
+    def test_multi_member_reconstruction_respects_peak_staging_byte_budget(self):
+        # Reproduce 20 KiB already staged + two 6 KiB members under a 32 KiB budget
+        # (scaled 1:1024 from 20 MiB + 6 MiB + 6 MiB <= 32 MiB) and also a split TAR
+        # reconstructed near the budget, verifying peak staging bytes never exceed budget.
+        from app.analyzers import carving as carving_mod
+
+        def dir_bytes(root: Path) -> int:
+            return sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
+
+        # Case 1: 20 KiB staged + two 6 KiB non-archive members = exact 32 KiB budget
+        work_a = self.root / "peak-budget-non-archive"
+        stage_a = work_a / "stage"
+        stage_a.mkdir(parents=True)
+        budget_a = Budget(byte_limit=32 * 1024, file_limit=100, deadline=time.monotonic() + 30)
+        artifacts_a = Artifacts(stage_a, budget_a)
+        artifacts_a.add(io.BytesIO(b"A" * (20 * 1024)), "existing.bin", "test")
+
+        multi_raw = gzip.compress(b"B" * (6 * 1024)) + gzip.compress(b"C" * (6 * 1024))
+        peak_a = [dir_bytes(work_a)]
+        orig_detect = carving_mod.detect_archive_kind_stream
+
+        def spy_detect(raw_stream):
+            peak_a[0] = max(peak_a[0], dir_bytes(work_a))
+            return orig_detect(raw_stream)
+
+        with patch.object(carving_mod, "detect_archive_kind_stream", side_effect=spy_detect):
+            carving_mod.extract_compressed_stream(
+                io.BytesIO(multi_raw),
+                "gzip",
+                artifacts_a,
+                output_name="payload.bin",
+                tool="gzip",
+            )
+        peak_a[0] = max(peak_a[0], dir_bytes(work_a))
+        self.assertEqual(artifacts_a.budget.consumed, 32 * 1024)
+        self.assertLessEqual(peak_a[0], budget_a.byte_limit)
+        self.assertEqual(peak_a[0], artifacts_a.budget.consumed)
+
+        # Case 2: Split TAR reconstructed across two compressed members near the byte limit
+        secret = b"FLAG{virtual-stream-peak-budget}" + b"X" * 1000
+        inner_tar = make_tar([("secret.txt", secret)])
+        split_at = 600
+        part1, part2 = inner_tar[:split_at], inner_tar[split_at:]
+        tar_limit = 20 * 1024 + len(inner_tar) + len(secret)
+
+        work_b = self.root / "peak-budget-split-tar"
+        stage_b = work_b / "stage"
+        stage_b.mkdir(parents=True)
+        budget_b = Budget(byte_limit=tar_limit, file_limit=100, deadline=time.monotonic() + 30)
+        artifacts_b = Artifacts(stage_b, budget_b)
+        artifacts_b.add(io.BytesIO(b"P" * (20 * 1024)), "existing.bin", "test")
+
+        peak_b = [dir_bytes(work_b)]
+        orig_extract_stream = carving_mod.extract_archive_stream
+
+        def spy_extract_stream(raw_stream, total_size, artifacts, depth=1, **kwargs):
+            peak_b[0] = max(peak_b[0], dir_bytes(work_b))
+            result_h = orig_extract_stream(raw_stream, total_size, artifacts, depth, **kwargs)
+            peak_b[0] = max(peak_b[0], dir_bytes(work_b))
+            return result_h
+
+        multi_tar = gzip.compress(part1) + gzip.compress(part2)
+        with patch.object(carving_mod, "extract_archive_stream", side_effect=spy_extract_stream):
+            carving_mod.extract_compressed_stream(
+                io.BytesIO(multi_tar),
+                "gzip",
+                artifacts_b,
+                output_name="split.tar",
+                tool="gzip",
+            )
+        peak_b[0] = max(peak_b[0], dir_bytes(work_b))
+        self.assertLessEqual(peak_b[0], budget_b.byte_limit)
+        self.assertEqual(peak_b[0], artifacts_b.budget.consumed)
+        staged_contents = [p.read_bytes() for p in stage_b.iterdir() if p.is_file()]
+        self.assertEqual(staged_contents.count(secret), 1)
+
+    def test_complete_independent_archives_in_multi_member_streams(self):
+        prefix = make_png()
+        compressors = [
+            ("gzip", lambda b: gzip.compress(b), "gzip compressed data"),
+            ("bz2", lambda b: bz2.compress(b), "bzip2 compressed data"),
+            ("xz", lambda b: lzma.compress(b, format=lzma.FORMAT_XZ), "xz compressed data"),
+        ]
+        tar_s1, tar_s2 = b"FLAG{independent-tar-one}", b"FLAG{independent-tar-two}"
+        tar1 = make_tar([("first.txt", tar_s1)])
+        tar2 = make_tar([("second.txt", tar_s2)])
+
+        zip_s1, zip_s2 = b"FLAG{independent-zip-one}", b"FLAG{independent-zip-two}"
+        zip1 = make_zip([("alpha.txt", zip_s1)])
+        zip2 = make_zip([("beta.txt", zip_s2)])
+
+        for kind, compress, desc in compressors:
+            with self.subTest(archive="tar", kind=kind):
+                self.results = self.root / f"indep-tar-{kind}"
+                payload = compress(tar1) + compress(tar2)
+                result = self.run_mocked(
+                    prefix + payload, MockCommands(extra_signatures=[(len(prefix), desc)])
+                )
+                self.assertEqual(result.status, "found", result.summary)
+                files = self.recovered_bytes(result)
+                self.assertEqual(files.count(tar_s1), 1)
+                self.assertEqual(files.count(tar_s2), 1)
+                self.assertEqual(len(files), 4)
+
+            with self.subTest(archive="zip", kind=kind):
+                self.results = self.root / f"indep-zip-{kind}"
+                payload = compress(zip1) + compress(zip2)
+                result = self.run_mocked(
+                    prefix + payload, MockCommands(extra_signatures=[(len(prefix), desc)])
+                )
+                self.assertEqual(result.status, "found", result.summary)
+                files = self.recovered_bytes(result)
+                self.assertEqual(files.count(zip_s1), 1)
+                self.assertEqual(files.count(zip_s2), 1)
+                self.assertEqual(len(files), 4)
+
+    def test_split_archive_fragments_recovered_once_without_double_counting(self):
+        prefix = make_png()
+        compressors = [
+            ("gzip", lambda b: gzip.compress(b), "gzip compressed data"),
+            ("bz2", lambda b: bz2.compress(b), "bzip2 compressed data"),
+            ("xz", lambda b: lzma.compress(b, format=lzma.FORMAT_XZ), "xz compressed data"),
+        ]
+        tar_secret = b"FLAG{split-tar-once}"
+        full_tar = make_tar([("split_tar.txt", tar_secret)])
+        tar_p1, tar_p2 = full_tar[:600], full_tar[600:]
+
+        zip_secret = b"FLAG{split-zip-once}"
+        full_zip = make_zip([("split_zip.txt", zip_secret)])
+        zip_mid = len(full_zip) // 2
+        zip_p1, zip_p2 = full_zip[:zip_mid], full_zip[zip_mid:]
+
+        for kind, compress, desc in compressors:
+            with self.subTest(archive="split_tar", kind=kind):
+                self.results = self.root / f"split-tar-once-{kind}"
+                payload = compress(tar_p1) + compress(tar_p2)
+                result = self.run_mocked(
+                    prefix + payload, MockCommands(extra_signatures=[(len(prefix), desc)])
+                )
+                self.assertEqual(result.status, "found", result.summary)
+                files = self.recovered_bytes(result)
+                self.assertEqual(files.count(tar_secret), 1)
+                self.assertEqual(len(files), 3)
+
+            with self.subTest(archive="split_zip", kind=kind):
+                self.results = self.root / f"split-zip-once-{kind}"
+                payload = compress(zip_p1) + compress(zip_p2)
+                result = self.run_mocked(
+                    prefix + payload, MockCommands(extra_signatures=[(len(prefix), desc)])
+                )
+                self.assertEqual(result.status, "found", result.summary)
+                files = self.recovered_bytes(result)
+                self.assertEqual(files.count(zip_secret), 1)
+                self.assertEqual(len(files), 3)
+
+
 if __name__ == "__main__":
     unittest.main()
