@@ -112,7 +112,7 @@ export function ToolsPanel({ result, openPlanes, demo }) {
   );
 }
 
-export function PlanesPanel({ result, id, demo, onExitDemo }) {
+export function PlanesPanel({ result, id, demo, onExitDemo, onRateLimit, suspended }) {
   const { planes, pending } = result;
   if (!demo && !planes)
     return (
@@ -124,7 +124,15 @@ export function PlanesPanel({ result, id, demo, onExitDemo }) {
     return <Empty title={'Bit-plane analyzer · ' + planes.status}>{planes.summary}</Empty>;
   return (
     <Suspense fallback={<p role="status">Loading bit planes…</p>}>
-      <BitPlaneViewer toolResult={planes?.raw} submissionId={id} demoMode={demo} onExitDemo={onExitDemo} />
+      <BitPlaneViewer
+        key={id}
+        toolResult={planes?.raw}
+        submissionId={id}
+        demoMode={demo}
+        onExitDemo={onExitDemo}
+        onRateLimit={onRateLimit}
+        suspended={suspended}
+      />
     </Suspense>
   );
 }

@@ -33,11 +33,20 @@ services:
       - "8000:8000"
     environment:
       APP_VERSION: ${APP_VERSION:-0.1.0}
+      # Only the Vite proxy may supply the client address to Uvicorn.
+      FORWARDED_ALLOW_IPS: "172.30.229.2"
       FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:5173}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      UPLOAD_RATE_LIMIT: "${UPLOAD_RATE_LIMIT:-10/10minutes}"
+      READ_RATE_LIMIT: "${READ_RATE_LIMIT:-120/minute}"
+      MAX_QUEUE_LENGTH: "${MAX_QUEUE_LENGTH:-50}"
       MONGO_URI: ${MONGO_URI:-mongodb://mongo:27017/tartarus}
       UPLOAD_DIR: /app/uploads
       UPLOAD_PASSWORD_KEY: ${UPLOAD_PASSWORD_KEY:-}
+      SUBMISSION_TTL_SECONDS: ${SUBMISSION_TTL_SECONDS:-86400}
+    networks:
+      - default
+      - proxy
     volumes:
       - ./backend/app:/app/app
       - uploads_data:/app/uploads
@@ -74,6 +83,25 @@ services:
       mongo:
         condition: service_healthy
 
+  cleanup:
+    image: tartarus-backend:dev
+    build:
+      context: .
+      dockerfile: docker/backend.Dockerfile
+    command: ["python", "-m", "app.workers.cleanup"]
+    restart: unless-stopped
+    environment:
+      MONGO_URI: ${MONGO_URI:-mongodb://mongo:27017/tartarus}
+      UPLOAD_DIR: /app/uploads
+      SUBMISSION_TTL_SECONDS: ${SUBMISSION_TTL_SECONDS:-86400}
+      CLEANUP_INTERVAL_SECONDS: ${CLEANUP_INTERVAL_SECONDS:-300}
+    volumes:
+      - ./backend/app:/app/app
+      - uploads_data:/app/uploads
+    depends_on:
+      mongo:
+        condition: service_healthy
+
   web:
     build:
       context: .
@@ -81,13 +109,24 @@ services:
     ports:
       - "5173:5173"
     environment:
+      VITE_UPLOAD_API_URL: /api/upload
       VITE_API_PROXY_TARGET: http://api:8000
+    networks:
+      proxy:
+        ipv4_address: 172.30.229.2
     volumes:
       - ./frontend:/app
       - /app/node_modules
     depends_on:
       api:
         condition: service_healthy
+
+networks:
+  proxy:
+    ipam:
+      config:
+        - subnet: 172.30.229.0/24
+          ip_range: 172.30.229.128/25
 
 volumes:
   mongo_data:

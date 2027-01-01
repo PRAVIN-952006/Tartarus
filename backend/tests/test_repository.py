@@ -2,12 +2,14 @@
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 from pymongo.errors import DuplicateKeyError
 
+from app.db import repository as repository_module
 from app.db.indexes import ensure_indexes
 from app.db.repository import (
     SUBMISSIONS,
@@ -43,6 +45,9 @@ class FakeCollection:
     async def insert_one(self, document: dict[str, Any]) -> None:
         raise DuplicateKeyError("duplicate key")
 
+    async def delete_one(self, query: dict[str, Any]) -> SimpleNamespace:
+        return SimpleNamespace(deleted_count=0)
+
     async def find_one(self, query: dict[str, Any]) -> dict[str, Any] | None:
         self.last_query = query
         return self.existing
@@ -59,6 +64,7 @@ class FakeDatabase:
 
 def test_add_returns_existing_on_duplicate_key() -> None:
     existing = make_submission()
+    existing.expires_at = datetime.now(UTC) + timedelta(hours=1)
     duplicate = make_submission()
     collection = FakeCollection(existing=existing.to_document())
     repo = SubmissionRepository(FakeDatabase(collection))  # type: ignore[arg-type]
@@ -155,3 +161,42 @@ def test_upsert_missing_submission_prevents_orphan_result() -> None:
     with pytest.raises(ValueError, match="missing submission"):
         asyncio.run(repo.upsert(make_result()))
     db[TOOL_RESULTS].replace_one.assert_not_awaited()
+
+
+def test_replaces_a_duplicate_that_expires_during_the_lookup(monkeypatch) -> None:
+    start = datetime(2027, 1, 1, tzinfo=UTC)
+    clock = [start]
+    old = SimpleNamespace(expires_at=start + timedelta(seconds=1))
+    stored = [old]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0]
+
+    class Collection:
+        async def insert_one(self, document):
+            if stored:
+                raise DuplicateKeyError("duplicate fingerprint")
+
+        async def delete_one(self, query):
+            cutoff = query["expires_at"]["$lte"]
+            removed = [item for item in stored if item.expires_at <= cutoff]
+            for item in removed:
+                stored.remove(item)
+            return SimpleNamespace(deleted_count=len(removed))
+
+    async def slow_lookup(**fingerprint):
+        clock[0] = start + timedelta(seconds=2)
+        return old
+
+    monkeypatch.setattr(repository_module, "datetime", Clock)
+    target = repository_module.SubmissionRepository({repository_module.SUBMISSIONS: Collection()})
+    monkeypatch.setattr(target, "find_by_fingerprint", slow_lookup)
+    new = SimpleNamespace(
+        created_at=start,
+        to_document=lambda: {"sha256": "a" * 64, "options_hash": "b"},
+    )
+
+    assert asyncio.run(target.add(new)) is new
+    assert stored == []

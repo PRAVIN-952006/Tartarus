@@ -6,6 +6,7 @@ these classes, which keeps the storage details (collection names, the
 """
 
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from uuid import uuid4
 
 from pymongo.asynchronous.database import AsyncDatabase
@@ -24,18 +25,37 @@ class SubmissionRepository:
         self._collection = database[SUBMISSIONS]
 
     async def add(self, submission: Submission) -> Submission:
-        """Store a new submission, or return the existing one on a duplicate."""
+        """Store a new submission, or return the existing unexpired duplicate.
+
+        An expired duplicate that cleanup has not removed yet is replaced.
+        """
         document = submission.to_document()
-        try:
-            await self._collection.insert_one(document)
-        except DuplicateKeyError:
-            existing = await self.find_by_fingerprint(
-                document["sha256"], document["options_hash"]
-            )
-            if existing is None:
-                raise
-            return existing
-        return submission
+        fingerprint = {
+            "sha256": document["sha256"],
+            "options_hash": document["options_hash"],
+        }
+        for attempt in range(3):
+            try:
+                await self._collection.insert_one(document)
+                return submission
+            except DuplicateKeyError:
+                # The expiry is part of the filter, so MongoDB checks and
+                # deletes in one step and can never remove a live record.
+                removed = await self._collection.delete_one(
+                    {**fingerprint, "expires_at": {"$lte": datetime.now(UTC)}}
+                )
+                if not removed.deleted_count:
+                    existing = await self.find_by_fingerprint(**fingerprint)
+                    # It may have expired while it was being looked up.
+                    if existing is not None:
+                        expires_at = existing.expires_at
+                        if expires_at.tzinfo is None:
+                            expires_at = expires_at.replace(tzinfo=UTC)
+                        if expires_at > datetime.now(UTC):
+                            return existing
+                if attempt == 2:
+                    raise
+        raise AssertionError("unreachable")
 
     async def get(self, submission_id: str) -> Submission | None:
         """Return one submission, or ``None`` when it does not exist."""
@@ -61,6 +81,16 @@ class SubmissionRepository:
             {"sha256": sha256}, {"_id": 1}
         )
         return document is not None
+
+    async def list_expired_ids(self, now: datetime) -> list[str]:
+        """Return the ids of submissions whose retention period has ended."""
+        cursor = self._collection.find({"expires_at": {"$lte": now}}, {"_id": 1})
+        return [document["_id"] async for document in cursor]
+
+    async def delete(self, submission_id: str) -> int:
+        """Delete one submission record and return how many were removed."""
+        result = await self._collection.delete_one({"_id": submission_id})
+        return result.deleted_count
 
     async def set_status(
         self, submission_id: str, status: SubmissionStatus
@@ -166,3 +196,7 @@ class ToolResultRepository:
             {"submission_id": submission_id}
         ).sort("_id", 1)
         return [ToolResult.from_document(document) async for document in cursor]
+
+    async def delete_for_submission(self, submission_id: str) -> None:
+        """Delete every result stored for a submission."""
+        await self._collection.delete_many({"submission_id": submission_id})

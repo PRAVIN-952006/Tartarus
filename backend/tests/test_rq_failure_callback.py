@@ -93,6 +93,10 @@ def test_both_enqueue_paths_wire_failure_callback_and_only_submission_id(
     calls: list[dict[str, Any]] = []
 
     class _FakeQueue:
+        key = "rq:queue:test"
+        connection = MagicMock()
+        connection.pipeline.return_value.__enter__.return_value.llen.return_value = 0
+
         def __init__(self, *_args: Any, **_kwargs: Any) -> None:
             pass
 
@@ -104,13 +108,11 @@ def test_both_enqueue_paths_wire_failure_callback_and_only_submission_id(
     res1 = enqueue_submission("sub-1", queue=_FakeQueue(), job_timeout=120)  # type: ignore[arg-type]
     assert res1 == "job-ok"
 
-    # Path 2: default Redis.from_url + Queue(DEFAULT_QUEUE)
-    fake_conn = MagicMock()
-    monkeypatch.setattr("app.workers.queue.Redis.from_url", lambda *_a, **_kw: fake_conn)
+    # Path 2: default queue
     monkeypatch.setattr("app.workers.queue.Queue", _FakeQueue)
     res2 = enqueue_submission("sub-2", job_timeout=240)
     assert res2 == "job-ok"
-    fake_conn.close.assert_called_once()
+    assert _FakeQueue.connection.pipeline.call_count == 2
 
     assert len(calls) == 2
     for idx, sub_id in enumerate(("sub-1", "sub-2")):

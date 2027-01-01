@@ -1,3 +1,5 @@
+import { parseRateLimit } from '../lib/rateLimit.js';
+
 /**
  * Bit-plane catalogue, backend result normalization, download helper,
  * and opt-in client-side sample plane renderer for BitPlaneViewer.
@@ -521,6 +523,30 @@ export function buildDownloadFilename(plane, submissionId, isPreviewFallback = f
   return `${samplePrefix}${prefix}${baseFilename}`;
 }
 
+export async function fetchPlaneBlob(src, title, signal) {
+  const response = await fetch(src, { signal });
+  if (response.status === 429) {
+    const body = await response.json().catch(() => null);
+    const error = new Error('Too many artifact requests.');
+    error.rateLimit = parseRateLimit(response.headers.get('Retry-After'), body, 'reads');
+    throw error;
+  }
+  if (!response.ok) {
+    throw new Error(`Request failed for ${title} (HTTP ${response.status}).`);
+  }
+
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  if (contentType && !contentType.startsWith('image/') && !contentType.includes('octet-stream')) {
+    throw new Error(`Unexpected response type (${contentType}) while loading ${title}.`);
+  }
+
+  const blob = await response.blob();
+  if (!blob || blob.size === 0) {
+    throw new Error(`Downloaded artifact for ${title} was empty.`);
+  }
+  return blob;
+}
+
 export async function downloadPlaneImage(plane, submissionId) {
   if (!plane) {
     throw new Error('No bit plane selected for download.');
@@ -552,27 +578,7 @@ export async function downloadPlaneImage(plane, submissionId) {
     return;
   }
 
-  let response;
-  try {
-    response = await fetch(src);
-  } catch (err) {
-    throw new Error(`Network error while downloading ${plane.title}: ${err?.message || 'request failed'}`);
-  }
-
-  if (!response.ok) {
-    throw new Error(`Download failed for ${plane.title} (HTTP ${response.status}).`);
-  }
-
-  const contentType = (response.headers.get('content-type') || '').toLowerCase();
-  if (contentType && !contentType.startsWith('image/') && !contentType.includes('octet-stream')) {
-    throw new Error(`Unexpected response type (${contentType}) while downloading ${plane.title}.`);
-  }
-
-  const blob = await response.blob();
-  if (!blob || blob.size === 0) {
-    throw new Error(`Downloaded artifact for ${plane.title} was empty.`);
-  }
-
+  const blob = await fetchPlaneBlob(src, plane.title);
   const objectUrl = URL.createObjectURL(blob);
   triggerAnchor(objectUrl);
   window.setTimeout(() => URL.revokeObjectURL(objectUrl), 4000);

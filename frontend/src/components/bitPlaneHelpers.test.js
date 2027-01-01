@@ -1,7 +1,33 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { buildDownloadFilename, buildPlaneCatalog, resolveCanonicalMap } from './bitPlaneHelpers.js';
+import {
+  buildDownloadFilename,
+  buildPlaneCatalog,
+  downloadPlaneImage,
+  fetchPlaneBlob,
+  resolveCanonicalMap,
+} from './bitPlaneHelpers.js';
+
+test('preview and download 429s expose the shared read cooldown', async (t) => {
+  t.mock.method(Date, 'now', () => 1000);
+  t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ limit: '120/minute' }, { status: 429, headers: { 'Retry-After': '12' } }),
+  );
+  const plane = { title: 'Red', filename: 'red.png', fullSrc: '/red.png' };
+  const expected = { rateLimit: { scope: 'reads', rule: '120/minute', until: 13000 } };
+  await assert.rejects(fetchPlaneBlob('/preview.png', 'Red'), expected);
+  await assert.rejects(downloadPlaneImage(plane, 'sub-A'), expected);
+});
+
+test('preview preserves image data and ordinary HTTP failures', async (t) => {
+  const request = t.mock.method(globalThis, 'fetch', async () =>
+    new Response('image bytes', { headers: { 'Content-Type': 'image/png' } }),
+  );
+  assert.equal(await (await fetchPlaneBlob('/preview.png', 'Red')).text(), 'image bytes');
+  request.mock.mockImplementation(async () => new Response(null, { status: 404 }));
+  await assert.rejects(fetchPlaneBlob('/preview.png', 'Red'), /HTTP 404/);
+});
 
 test('preview-only file without structured metadata is not labelled full resolution', () => {
   const catalog = buildPlaneCatalog({

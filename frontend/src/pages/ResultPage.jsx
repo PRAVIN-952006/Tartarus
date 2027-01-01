@@ -5,6 +5,7 @@ import { FlaskConical, Loader2, RefreshCw } from 'lucide-react';
 import { usePageTitle } from '../hooks/usePageTitle';
 import { useSubmission } from '../hooks/useSubmission';
 import { ROUTES } from '../lib/routes';
+import RateLimitedPage from './RateLimitedPage';
 import ResultSummary from '../components/ResultSummary';
 import { FilesPanel, PlanesPanel, ToolsPanel } from '../components/ResultPanels';
 import HexPanel from '../components/HexPanel';
@@ -19,7 +20,7 @@ const tabs = [
 ];
 const ease = [0.16, 1, 0.3, 1];
 
-function ResultViews({ id, submission, connectionMode, demo, setDemo }) {
+function ResultViews({ id, submission, connectionMode, demo, setDemo, onRateLimit, suspended }) {
   const [params, setParams] = useSearchParams();
   const refs = useRef([]);
   const reduced = useReducedMotion();
@@ -59,7 +60,13 @@ function ResultViews({ id, submission, connectionMode, demo, setDemo }) {
           </button>
         </header>
       ) : (
-        <ResultSummary result={result} id={id} openPlanes={openPlanes} connectionMode={connectionMode} />
+        <ResultSummary
+          result={result}
+          id={id}
+          openPlanes={openPlanes}
+          connectionMode={connectionMode}
+          onRateLimit={onRateLimit}
+        />
       )}
 
       <div className="result-views">
@@ -121,6 +128,8 @@ function ResultViews({ id, submission, connectionMode, demo, setDemo }) {
                 demo={demo}
                 openPlanes={openPlanes}
                 onExitDemo={() => setDemo(false)}
+                onRateLimit={onRateLimit}
+                suspended={suspended}
               />
             </Motion.div>
           )}
@@ -138,8 +147,9 @@ function ResultViews({ id, submission, connectionMode, demo, setDemo }) {
 
 function Submission({ id, demo }) {
   const [, setParams] = useSearchParams();
-  const { submission, fetchState, connectionMode, errorDetail, transientNotice, retry } =
-    useSubmission(id, { enabled: !demo });
+  const {
+    submission, fetchState, connectionMode, errorDetail, transientNotice, rateLimit, reportReadLimit, retry,
+  } = useSubmission(id, { enabled: !demo });
 
   function setDemo(enabled) {
     setParams(
@@ -155,6 +165,10 @@ function Submission({ id, demo }) {
     );
   }
 
+  if (rateLimit && !rateLimit.retryArtifact) {
+    return <RateLimitedPage limit={rateLimit} onRetry={retry} />;
+  }
+
   const expired = submission?.status === 'expired';
   const title = expired
     ? 'Submission expired'
@@ -162,8 +176,9 @@ function Submission({ id, demo }) {
       ? 'Submission not found'
       : 'Could not load submission';
 
-  return (
-    <section className="result-page">
+  // Keep the selected artifact and viewer state mounted during the cooldown.
+  const content = (
+    <section className="result-page" hidden={Boolean(rateLimit)}>
       {transientNotice && (
         <div
           role="status"
@@ -182,6 +197,8 @@ function Submission({ id, demo }) {
           connectionMode={connectionMode}
           demo={demo}
           setDemo={setDemo}
+          onRateLimit={reportReadLimit}
+          suspended={Boolean(rateLimit)}
         />
       ) : fetchState === 'loading' ? (
         <p role="status" className="flex items-center gap-3">
@@ -211,6 +228,12 @@ function Submission({ id, demo }) {
         </div>
       )}
     </section>
+  );
+  return (
+    <>
+      {rateLimit && <RateLimitedPage limit={rateLimit} onRetry={retry} />}
+      {content}
+    </>
   );
 }
 
