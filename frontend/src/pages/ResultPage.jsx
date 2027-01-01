@@ -1,4 +1,4 @@
-import { useMemo, useRef } from 'react';
+import { useLayoutEffect, useMemo, useRef } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { motion as Motion, MotionConfig, useReducedMotion } from 'motion/react';
 import { FlaskConical, Loader2, RefreshCw } from 'lucide-react';
@@ -27,6 +27,16 @@ function ResultViews({ id, submission, connectionMode, demo, setDemo, onRateLimi
   const result = useMemo(() => normalizeSubmission(submission, id), [submission, id]);
   const selected = tabs.find((tab) => tab.id === params.get('tab')) ?? tabs[demo ? 1 : 0];
   const counts = [result.tools.length, demo ? 32 : result.planeCount, null, result.files.length];
+
+  const wasSuspended = useRef(false);
+  useLayoutEffect(() => {
+    if (wasSuspended.current && !suspended && document.activeElement === document.body) {
+      const panel = document.getElementById('panel-' + selected.id);
+      const target = panel?.querySelector('select') ?? refs.current[tabs.indexOf(selected)];
+      target?.focus();
+    }
+    wasSuspended.current = suspended;
+  }, [suspended, selected]);
 
   function select(index) {
     const next = new URLSearchParams(params);

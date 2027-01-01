@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
+import { useArtifactPreview } from './useArtifactPreview.js';
 import {
   MAX_SSE_RECONNECT_ATTEMPTS,
   POLL_INTERVAL_MS,
@@ -518,6 +519,58 @@ describe('useSubmission hook lifecycle', () => {
     assert.equal(report({ scope: 'reads', until }, retryArtifact), false);
     assert.equal(harness.current.rateLimit, null);
     harness.unmount();
+  });
+
+  it('pauses live updates, retries the selected preview once, then recovers missed reports', async (t) => {
+    let now = 1000;
+    t.mock.method(Date, 'now', () => now);
+    const snapshots = [
+      { status: 'running', results: [] },
+      { status: 'done', results: [{ tool: 'strings', status: 'ok' }] },
+    ];
+    globalThis.fetch = async () => makeJsonResponse(snapshots.shift());
+    const job = createHookHarness(useSubmission, ['job']);
+    await env.flushMicrotasks();
+    const load = t.mock.fn(async (href) => {
+      if (now < 3000) throw Object.assign(new Error('429'), { rateLimit: { scope: 'reads', until: 3000 } });
+      return 'loaded ' + href;
+    });
+    const preview = createHookHarness(useArtifactPreview, ['/second', load, job.current.reportReadLimit]);
+    await env.flushMicrotasks();
+    assert.ok(env.eventSources[0].closed);
+    job.current.retry();
+    await env.advanceTimersByTime(POLL_INTERVAL_MS * 2);
+    assert.equal(load.mock.callCount(), 1);
+    assert.equal(snapshots.length, 1);
+    now = 3000;
+    job.current.retry();
+    await env.flushMicrotasks();
+    assert.equal(preview.current.data, 'loaded /second');
+    assert.equal(job.current.rateLimit, null);
+    assert.equal(snapshots.length, 1);
+    await env.advanceTimersByTime(POLL_INTERVAL_MS);
+    assert.equal(job.current.submission.results[0].tool, 'strings');
+    assert.equal(load.mock.callCount(), 2);
+    assert.equal(env.timers.size, 0);
+    preview.unmount();
+    job.unmount();
+  });
+
+  it('cannot retry an old preview after selecting another artifact', async (t) => {
+    const report = t.mock.fn(() => true);
+    const load = t.mock.fn(async (href) => {
+      if (href === '/old') throw Object.assign(new Error('429'), { rateLimit: { until: 1000 } });
+      return 'fresh';
+    });
+    const preview = createHookHarness(useArtifactPreview, ['/old', load, report]);
+    await env.flushMicrotasks();
+    const retryOld = report.mock.calls[0].arguments[1];
+    preview.rerender('/new', load, report);
+    await retryOld();
+    await env.flushMicrotasks();
+    assert.equal(load.mock.callCount(), 2);
+    assert.equal(preview.current.data, 'fresh');
+    preview.unmount();
   });
 
   it('shows the read cooldown and clears it when leaving and returning to a submission', async () => {

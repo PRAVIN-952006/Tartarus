@@ -2,6 +2,8 @@ import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowRight, FileImage, Radio, Upload } from 'lucide-react';
 import BrushProgressLoader from './BrushProgressLoader';
+import { useArtifactPreview } from '../hooks/useArtifactPreview';
+import { fetchPlaneBlob } from './bitPlaneHelpers';
 import { POLL_INTERVAL_MS } from '../hooks/useSubmission';
 import CopyButton from './CopyButton';
 import { planePreview } from './resultHelpers';
@@ -13,13 +15,30 @@ const connectionLabels = {
   polling: `Polling (${POLL_INTERVAL_MS / 1000}s)`,
 };
 
-function Thumbnail({ src, alt, children }) {
-  const [failed, setFailed] = useState(null);
-  if (!src || failed === src) return children;
-  return <img src={src} alt={alt} title={alt} onError={() => setFailed(src)} />;
+function readThumbnail(src, signal) {
+  return fetchPlaneBlob(src, 'result preview', signal);
 }
 
-function Capture({ result, id, openPlanes, connectionMode }) {
+function Thumbnail({ src, alt, children, onRateLimit }) {
+  const preview = useArtifactPreview(src, readThumbnail, onRateLimit);
+  const [failed, setFailed] = useState(null);
+  if (preview?.limited) {
+    return (
+      <button
+        type="button"
+        className="btn btn-ghost btn-sm"
+        aria-label={`Retry preview for ${alt}`}
+        onClick={preview.retry}
+      >
+        Retry preview
+      </button>
+    );
+  }
+  if (!preview?.data || failed === src) return children;
+  return <img src={preview.data} alt={alt} title={alt} onError={() => setFailed(src)} />;
+}
+
+function Capture({ result, id, openPlanes, connectionMode, onRateLimit }) {
   const { tools, flags, planes, verdict, pending, completed, total, progress } = result;
   const found = tools.filter((tool) => tool.status === 'found');
   const problems = tools.filter((tool) => ['error', 'timeout'].includes(tool.status));
@@ -131,7 +150,7 @@ function Capture({ result, id, openPlanes, connectionMode }) {
       </div>
       {preview && (
         <div className="plane-lead">
-          <Thumbnail src={preview} alt="Red channel, bit 0" />
+          <Thumbnail src={preview} alt="Red channel, bit 0" onRateLimit={onRateLimit} />
           <strong>Inspect plane R0</strong>
           <p>Check the lowest bit of the red channel for text or patterns the tools may have missed.</p>
           <button type="button" onClick={openPlanes}>
@@ -143,7 +162,7 @@ function Capture({ result, id, openPlanes, connectionMode }) {
   );
 }
 
-export default function ResultSummary({ result, id, openPlanes, connectionMode }) {
+export default function ResultSummary({ result, id, openPlanes, connectionMode, onRateLimit }) {
   const { file, planes } = result;
   const { filename, mime, size, sha256 } = file;
   const { width, height } = planes?.raw.output?.meta || {};
@@ -151,7 +170,11 @@ export default function ResultSummary({ result, id, openPlanes, connectionMode }
     <>
       <header className="result-head">
         <div className="result-image">
-          <Thumbnail src={planePreview(id, planes, 'r_bit_7')} alt="Red channel, bit 7">
+          <Thumbnail
+            src={planePreview(id, planes, 'r_bit_7')}
+            alt="Red channel, bit 7"
+            onRateLimit={onRateLimit}
+          >
             <FileImage size={32} aria-hidden="true" />
           </Thumbnail>
         </div>
@@ -199,7 +222,13 @@ export default function ResultSummary({ result, id, openPlanes, connectionMode }
           </CopyButton>
         </div>
       </header>
-      <Capture result={result} id={id} openPlanes={openPlanes} connectionMode={connectionMode} />
+      <Capture
+        result={result}
+        id={id}
+        openPlanes={openPlanes}
+        connectionMode={connectionMode}
+        onRateLimit={onRateLimit}
+      />
     </>
   );
 }

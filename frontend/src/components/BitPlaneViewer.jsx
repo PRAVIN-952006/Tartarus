@@ -163,6 +163,7 @@ function PlaneImage({ src, alt, onError, onDeferredRetry, ...props }) {
 
 function PlaneTile({
   plane,
+  suspended,
   compareSlot,
   compareMode,
   pixelated,
@@ -179,7 +180,7 @@ function PlaneTile({
 
   useEffect(() => {
     const node = cardRef.current;
-    if (!node || typeof IntersectionObserver === 'undefined') return undefined;
+    if (suspended || inView || !node || typeof IntersectionObserver === 'undefined') return undefined;
 
     const observer = new IntersectionObserver(
       (entries) => {
@@ -195,7 +196,7 @@ function PlaneTile({
 
     observer.observe(node);
     return () => observer.disconnect();
-  }, []);
+  }, [suspended, inView]);
 
   const imgSrc = useMemo(() => {
     if (!inView || !plane.available) return '';
@@ -1517,6 +1518,7 @@ function PlaneViewer({
                 <PlaneTile
                   key={`${plane.key}-${plane.previewSrc || plane.fullSrc || (plane.isSample ? 'demo' : 'missing')}`}
                   plane={plane}
+                  suspended={suspended}
                   compareSlot={compareSlot}
                   compareMode={compareMode}
                   pixelated={pixelated}
@@ -1551,6 +1553,7 @@ function PlaneViewer({
                 <PlaneTile
                   key={`${plane.key}-${plane.previewSrc || plane.fullSrc || (plane.isSample ? 'demo' : 'missing')}`}
                   plane={plane}
+                  suspended={suspended}
                   compareSlot={compareSlot}
                   compareMode={compareMode}
                   pixelated={pixelated}
