@@ -132,7 +132,7 @@ class Artifacts:
             if tool not in old["tools"]:
                 old["tools"].append(tool)
             return self.stage / Path(old["path"]).name
-        unique_name = _disambiguate_name(name[:200], self.used_names)[:200]
+        unique_name = _disambiguate_name(name, self.used_names)
         item = {
             "path": f"carving/{path.name}",
             "name": unique_name,
@@ -303,20 +303,29 @@ def detect_archive_kind(path: Path) -> str | None:
     return None
 
 
-def _disambiguate_name(name: str, used: set[str]) -> str:
-    """Produce a collision-free logical member name when an archive repeats a path."""
-    normalized = name.rstrip("/")
-    if normalized not in used:
-        used.add(normalized)
-        return normalized
+def _disambiguate_name(name: str, used: set[str], max_len: int = 200) -> str:
+    """Produce a collision-free logical member name within max_len characters."""
+    normalized = name.rstrip("/") or "file"
+    base_candidate = normalized[:max_len]
+    if base_candidate not in used:
+        used.add(base_candidate)
+        return base_candidate
     posix = PurePosixPath(normalized)
     stem = posix.stem or "file"
     suffix = posix.suffix
     parent = str(posix.parent)
+    prefix = f"{parent}/" if parent != "." else ""
     index = 2
     while True:
-        candidate = f"{stem}__{index}{suffix}"
-        full = f"{parent}/{candidate}" if parent != "." else candidate
+        tag = f"__{index}"
+        tail = f"{tag}{suffix}" if len(tag) + len(suffix) <= max_len else tag
+        avail = max_len - len(tail)
+        if avail <= 0:
+            full = tail[-max_len:]
+        elif len(prefix) < avail:
+            full = f"{prefix}{stem[: avail - len(prefix)]}{tail}"
+        else:
+            full = f"{(prefix + stem)[:avail]}{tail}"
         if full not in used:
             used.add(full)
             return full
@@ -369,20 +378,20 @@ class _BoundedDecompressStream:
         while not self._buffer and not self._eof:
             self._budget.check_deadline()
             if self._kind == "gzip":
+                if self._decoder.eof:
+                    self._eof = True
+                    break
                 tail = self._decoder.unconsumed_tail
                 if tail:
                     out = self._decoder.decompress(tail, target)
                 else:
                     in_chunk = self._raw.read(_CHUNK)
                     if not in_chunk:
-                        if not self._decoder.eof:
-                            raise UnsafeCarving("Truncated gzip stream")
-                        self._eof = True
-                        break
+                        raise UnsafeCarving("Truncated gzip stream")
                     out = self._decoder.decompress(in_chunk, target)
                 if out:
                     self._buffer.extend(out)
-                if self._decoder.eof and not self._decoder.unconsumed_tail:
+                if self._decoder.eof:
                     flushed = self._decoder.flush()
                     if flushed:
                         self._buffer.extend(flushed)
@@ -661,26 +670,37 @@ def extract_compressed_stream(
     tool: str,
     depth: int = 1,
 ) -> tuple[int, int]:
-    """Decompress a single gzip/bzip2/xz stream with strict chunk and memory bounds.
+    """Decompress one or more concatenated gzip/bzip2/xz members with strict bounds.
 
     Returns (subtree_height, input_bytes_consumed).
     """
     if depth > _MAX_DEPTH:
         raise UnsafeCarving("Archive nesting depth limit exceeded")
-    artifacts.budget.check_deadline()
-    bounded = _BoundedDecompressStream(raw_stream, kind, artifacts.budget)
-    path = artifacts.add(bounded, output_name, tool)
-    consumed = max(0, int(raw_stream.tell()) - bounded.unused_bytes)
-    height = 1
-    nested_kind = detect_archive_kind(path)
-    if nested_kind is not None:
-        height = max(
-            height,
-            1 + extract_archive(
-                path, artifacts, depth + 1, kind=nested_kind, original_name=output_name
-            ),
-        )
-    return height, consumed
+    start_pos = int(raw_stream.tell())
+    pos = start_pos
+    max_height = 1
+    while True:
+        raw_stream.seek(pos)
+        artifacts.budget.check_deadline()
+        bounded = _BoundedDecompressStream(raw_stream, kind, artifacts.budget)
+        path = artifacts.add(bounded, output_name, tool)
+        member_end = int(raw_stream.tell()) - bounded.unused_bytes
+        if member_end <= pos:
+            break
+        pos = member_end
+        nested_kind = detect_archive_kind(path)
+        if nested_kind is not None:
+            max_height = max(
+                max_height,
+                1 + extract_archive(
+                    path, artifacts, depth + 1, kind=nested_kind, original_name=output_name
+                ),
+            )
+        raw_stream.seek(pos)
+        peek = raw_stream.read(12)
+        if not peek or not validate_stream_magic(peek, 0, kind):
+            break
+    return max_height, pos - start_pos
 
 
 def extract_compressed(
@@ -865,22 +885,35 @@ class CarvingAnalyzer(BaseAnalyzer):
                 zip_offsets = {
                     row["offset"] for row in signatures if "zip archive" in row["description"].lower()
                 }
-                covered_spans = list(zip_ranges(data))
-                for start, end in covered_spans:
-                    tool = "binwalk" if start in zip_offsets else "zip-range"
-                    path = artifacts.add(io.BytesIO(data[start:end]), f"zip-{start}.zip", tool)
-                    extract_zip(path, artifacts)
-
-                for offset, kind in binwalk_archive_offsets(signatures, data, covered_spans):
+                candidates: list[tuple[int, str, int | None]] = [
+                    (start, "zip", end) for start, end in zip_ranges(data)
+                ]
+                candidates.extend(
+                    (offset, kind, None)
+                    for offset, kind in binwalk_archive_offsets(signatures, data, [])
+                )
+                candidates.sort(key=lambda item: item[0])
+                covered_spans: list[tuple[int, int]] = []
+                for offset, kind, zip_end in candidates:
                     if any(start <= offset < end for start, end in covered_spans):
                         continue
                     artifacts.budget.check_deadline()
-                    raw_slice = io.BytesIO(data[offset:])
-                    if kind == "tar":
+                    if kind == "zip" and zip_end is not None:
+                        tool = "binwalk" if offset in zip_offsets else "zip-range"
+                        path = artifacts.add(
+                            io.BytesIO(data[offset:zip_end]), f"zip-{offset}.zip", tool
+                        )
+                        extract_zip(path, artifacts)
+                        covered_spans.append((offset, zip_end))
+                    elif kind == "tar":
+                        raw_slice = io.BytesIO(data[offset:])
                         _, consumed = extract_tar_stream(
                             raw_slice, artifacts, tool="binwalk", depth=1
                         )
+                        if consumed > 0:
+                            covered_spans.append((offset, offset + consumed))
                     else:
+                        raw_slice = io.BytesIO(data[offset:])
                         _, consumed = extract_compressed_stream(
                             raw_slice,
                             kind,
@@ -889,8 +922,8 @@ class CarvingAnalyzer(BaseAnalyzer):
                             tool="binwalk",
                             depth=1,
                         )
-                    if consumed > 0:
-                        covered_spans.append((offset, offset + consumed))
+                        if consumed > 0:
+                            covered_spans.append((offset, offset + consumed))
 
                 artifacts.budget.check_deadline()
                 remaining = max(0.1, deadline - time.monotonic())

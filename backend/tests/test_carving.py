@@ -914,6 +914,129 @@ class ArchiveAndStreamCarvingTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             budget.reserve(10, 0)
 
+    def test_large_gzip_over_chunk_with_trailing_bytes_and_second_stream(self):
+        prefix = make_png()
+        first_payload = b"G" * 80_000
+        first_gz = gzip.compress(first_payload)
+
+        # Case 1: >64 KiB gzip followed by trailing garbage and an independent ZIP.
+        after_zip = make_zip([("after.txt", b"after-trailing")])
+        data_trailing = prefix + first_gz + b"trailing-garbage-bytes" + after_zip
+        sigs_trailing = [(len(prefix), "gzip compressed data")]
+        result = self.run_mocked(data_trailing, MockCommands(extra_signatures=sigs_trailing))
+        self.assertEqual(result.status, "found", result.summary)
+        recovered = self.recovered_bytes(result)
+        self.assertIn(first_payload, recovered)
+        self.assertIn(b"after-trailing", recovered)
+
+        # Case 2: >64 KiB gzip followed immediately by a second gzip member.
+        self.results = self.root / "gzip-second-stream"
+        second_payload = b"second-member-flag"
+        second_gz = gzip.compress(second_payload)
+        data_concat = prefix + first_gz + second_gz
+        sigs_concat = [
+            (len(prefix), "gzip compressed data"),
+            (len(prefix) + len(first_gz), "gzip compressed data"),
+        ]
+        result = self.run_mocked(data_concat, MockCommands(extra_signatures=sigs_concat))
+        self.assertEqual(result.status, "found", result.summary)
+        recovered = self.recovered_bytes(result)
+        self.assertIn(first_payload, recovered)
+        self.assertIn(second_payload, recovered)
+
+    def test_tar_containing_99_file_zip_counts_once_and_consecutive_archives_work(self):
+        prefix = make_png()
+        entries = [(f"f{i}.txt", f"tiny-{i}".encode()) for i in range(99)]
+        inner_zip = make_zip(entries)
+        outer_tar = make_tar([("inner.zip", inner_zip)])
+        tar_offset = len(prefix)
+        zip_offset = tar_offset + outer_tar.index(inner_zip)
+        commands = MockCommands(
+            zip_offsets=[zip_offset],
+            extra_signatures=[(tar_offset, "POSIX tar archive")],
+        )
+        result = self.run_mocked(prefix + outer_tar, commands)
+        self.assertEqual(result.status, "found", result.summary)
+        self.assertEqual(len(result.files), 100)
+        recovered = self.recovered_bytes(result)
+        self.assertIn(b"tiny-0", recovered)
+        self.assertIn(b"tiny-98", recovered)
+
+        # Consecutive independent archives across formats still extract independently.
+        self.results = self.root / "consecutive-mixed"
+        indep_tar = make_tar([("t.txt", b"from-tar")])
+        indep_zip = make_zip([("z.txt", b"from-zip")])
+        indep_gz = gzip.compress(b"from-gz")
+        combined = prefix + indep_tar + indep_zip + indep_gz
+        off_tar = len(prefix)
+        off_zip = off_tar + len(indep_tar)
+        off_gz = off_zip + len(indep_zip)
+        commands = MockCommands(
+            zip_offsets=[off_zip],
+            extra_signatures=[
+                (off_tar, "POSIX tar archive"),
+                (off_gz, "gzip compressed data"),
+            ],
+        )
+        result = self.run_mocked(combined, commands)
+        self.assertEqual(result.status, "found", result.summary)
+        recovered = self.recovered_bytes(result)
+        for expected in (b"from-tar", b"from-zip", b"from-gz"):
+            self.assertIn(expected, recovered)
+
+    def test_concatenated_compressed_streams_inside_tar_gzip_bz2_and_xz(self):
+        prefix = make_png()
+        multi_gz = gzip.compress(b"gz-first") + gzip.compress(b"gz-second")
+        multi_bz2 = bz2.compress(b"bz2-first") + bz2.compress(b"bz2-second")
+        multi_xz = (
+            lzma.compress(b"xz-first", format=lzma.FORMAT_XZ)
+            + lzma.compress(b"xz-second", format=lzma.FORMAT_XZ)
+        )
+        outer_tar = make_tar([
+            ("multi.gz", multi_gz),
+            ("multi.bz2", multi_bz2),
+            ("multi.xz", multi_xz),
+        ])
+        sigs = [(len(prefix), "POSIX tar archive")]
+        result = self.run_mocked(prefix + outer_tar, MockCommands(extra_signatures=sigs))
+        self.assertEqual(result.status, "found", result.summary)
+        recovered = self.recovered_bytes(result)
+        for expected in (
+            b"gz-first",
+            b"gz-second",
+            b"bz2-first",
+            b"bz2-second",
+            b"xz-first",
+            b"xz-second",
+        ):
+            self.assertIn(expected, recovered)
+
+    def test_long_200_char_tar_filename_collisions_preserve_unique_names(self):
+        prefix = make_png()
+        long_no_ext = "a" * 200
+        long_with_ext = ("b" * 196) + ".txt"
+        self.assertEqual(len(long_no_ext), 200)
+        self.assertEqual(len(long_with_ext), 200)
+        tar_data = make_tar(
+            [
+                (long_no_ext, b"no-ext-1"),
+                (long_no_ext, b"no-ext-2"),
+                (long_with_ext, b"with-ext-1"),
+                (long_with_ext, b"with-ext-2"),
+            ],
+            fmt=tarfile.PAX_FORMAT,
+        )
+        sigs = [(len(prefix), "POSIX tar archive")]
+        result = self.run_mocked(prefix + tar_data, MockCommands(extra_signatures=sigs))
+        self.assertEqual(result.status, "found", result.summary)
+        recovered = self.recovered_bytes(result)
+        self.assertCountEqual(recovered, [b"no-ext-1", b"no-ext-2", b"with-ext-1", b"with-ext-2"])
+        names = [item["name"] for item in result.meta["files"]]
+        self.assertEqual(len(names), 4)
+        self.assertEqual(len(names), len(set(names)))
+        for name in names:
+            self.assertLessEqual(len(name), 200)
+
 
 if __name__ == "__main__":
     unittest.main()
