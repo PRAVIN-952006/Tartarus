@@ -76,7 +76,7 @@ jobs:
         run: uv run --locked pytest
 
   frontend:
-    name: Frontend (lint + build)
+    name: Frontend (tests + lint + build)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -96,6 +96,9 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Run frontend tests
+        run: node --test src/components/*.test.js src/hooks/*.test.js src/lib/*.test.js
 
       - name: Lint
         run: npm run lint

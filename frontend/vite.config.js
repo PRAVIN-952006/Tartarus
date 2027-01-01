@@ -85,6 +85,11 @@ export default defineConfig({
       '/api': {
         target: apiProxyTarget,
         changeOrigin: true,
+        // Replace caller-supplied headers before the proxy builds its request.
+        bypass(req) {
+          req.headers['x-forwarded-for'] = req.socket.remoteAddress;
+          req.headers['x-forwarded-proto'] = req.socket.encrypted ? 'https' : 'http';
+        },
       },
     },
   },

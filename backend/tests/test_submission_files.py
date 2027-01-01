@@ -453,3 +453,8 @@ def test_cross_segment_passphrase_redacts_dir_and_name_in_files_and_meta(
         assert res.headers["content-type"] == "image/png"
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.fixture(autouse=True)
+def isolate_http_tests(monkeypatch):
+    monkeypatch.setattr("app.middleware.ratelimit.RateLimitMiddleware.check", lambda *_: None)

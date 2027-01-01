@@ -1,4 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -22,6 +32,7 @@ import {
   appendRetryParam,
   buildPlaneCatalog,
   downloadPlaneImage,
+  fetchPlaneBlob,
   renderSamplePlaneDataUrl,
 } from './bitPlaneHelpers';
 
@@ -66,6 +77,90 @@ function getPlaneSrc(plane, preferFull = false, retryCount = 0) {
   return appendRetryParam(remote, retryCount);
 }
 
+const ReadLimitContext = createContext(null);
+
+function PreviewRetryButton({ alt, until, retry, className }) {
+  const [now, setNow] = useState(Date.now);
+  const waiting = now < until;
+
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [waiting]);
+
+  return (
+    <button
+      type="button"
+      className={className}
+      aria-label={`Retry preview for ${alt}`}
+      disabled={waiting}
+      onClick={() => {
+        if (Date.now() >= until) retry();
+      }}
+    >
+      {waiting ? `Retry in ${Math.ceil((until - now) / 1000)}s` : 'Retry preview'}
+    </button>
+  );
+}
+
+// Native image errors hide the status and Retry-After header. Fetch remote
+// images once and render a local URL for the lifetime of this preview.
+function PlaneImage({ src, alt, onError, onDeferredRetry, ...props }) {
+  const reportLimit = useContext(ReadLimitContext);
+  const [image, setImage] = useState(null);
+  const [attempt, setAttempt] = useState(0);
+  const [cooldown, setCooldown] = useState(null);
+  const handleFailure = useEffectEvent(() => onError());
+  const local = /^(data|blob):/.test(src);
+
+  useEffect(() => {
+    if (local || !src) return;
+    const controller = new AbortController();
+    let url;
+    fetchPlaneBlob(src, alt, controller.signal)
+      .then((blob) => {
+        if (controller.signal.aborted) return;
+        url = URL.createObjectURL(blob);
+        setImage({ src, url });
+      })
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        if (error.rateLimit) {
+          const retry = () => {
+            if (controller.signal.aborted) return;
+            setCooldown(null);
+            onDeferredRetry?.(null);
+            setAttempt((count) => count + 1);
+          };
+          if (reportLimit?.(error.rateLimit, retry)) return;
+          const blocked = { src, until: error.rateLimit.until, retry };
+          setCooldown(blocked);
+          onDeferredRetry?.(blocked);
+          return;
+        }
+        handleFailure();
+      });
+    return () => {
+      controller.abort();
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [src, alt, local, reportLimit, attempt, onDeferredRetry]);
+
+  if (!local && cooldown?.src === src) {
+    return (
+      <div className="relative flex h-full flex-col items-center justify-center gap-2 bg-paper-high p-2 text-center">
+        <span className="text-xs text-ink-muted">Preview rate limited</span>
+        {!onDeferredRetry && (
+          <PreviewRetryButton alt={alt} {...cooldown} className="btn btn-outline btn-sm" />
+        )}
+      </div>
+    );
+  }
+  if (!local && image?.src !== src) return null;
+  return <img src={local ? src : image.url} alt={alt} onError={onError} {...props} />;
+}
+
 function PlaneTile({
   plane,
   compareSlot,
@@ -80,6 +175,7 @@ function PlaneTile({
   const [loaded, setLoaded] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
+  const [deferredRetry, setDeferredRetry] = useState(null);
 
   useEffect(() => {
     const node = cardRef.current;
@@ -89,10 +185,9 @@ function PlaneTile({
       (entries) => {
         const entry = entries[entries.length - 1];
         if (!entry) return;
-        const visible = entry.isIntersecting;
-        setInView(visible);
-        if (!visible) {
-          setLoaded(false);
+        if (entry.isIntersecting) {
+          setInView(true);
+          observer.disconnect();
         }
       },
       { rootMargin: '250px' },
@@ -155,12 +250,13 @@ function PlaneTile({
               {!loaded && (
                 <div className="absolute inset-0 animate-pulse bg-paper-high" aria-hidden="true" />
               )}
-              <img
+              <PlaneImage
                 key={`${plane.key}-${retryCount}`}
                 src={imgSrc}
                 alt={plane.title}
                 loading="lazy"
                 decoding="async"
+                onDeferredRetry={setDeferredRetry}
                 onLoad={() => {
                   setLoaded(true);
                   setLoadFailed(false);
@@ -210,6 +306,14 @@ function PlaneTile({
           </div>
         </div>
       </button>
+
+      {deferredRetry && deferredRetry.src === imgSrc && (
+        <PreviewRetryButton
+          alt={plane.title}
+          {...deferredRetry}
+          className="btn btn-outline btn-sm absolute top-1.5 right-1.5 bg-paper"
+        />
+      )}
 
       {loadFailed && plane.available && (
         <button
@@ -412,7 +516,7 @@ function CompareViewport({
             </button>
           </div>
         ) : (
-          <img
+          <PlaneImage
             key={`${plane.key}-${retryCount}`}
             src={src}
             alt={plane.title}
@@ -432,6 +536,7 @@ function CompareViewport({
 
 function LightboxModal({
   planes,
+  suspended,
   activeIndex,
   pixelated,
   downloadingKey,
@@ -493,16 +598,18 @@ function LightboxModal({
     onNavigate((activeIndex + 1) % planes.length);
   }, [activeIndex, onNavigate, planes.length, resetView]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (suspended) return;
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     closeBtnRef.current?.focus();
     return () => {
       document.body.style.overflow = prevOverflow;
     };
-  }, []);
+  }, [suspended]);
 
   useEffect(() => {
+    if (suspended) return;
     const onKeyDown = (e) => {
       if (e.key === 'Tab') {
         const modal = modalRef.current;
@@ -552,9 +659,10 @@ function LightboxModal({
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [goNext, goPrev, onClose, resetView, zoomIn, zoomOut]);
+  }, [goNext, goPrev, onClose, resetView, suspended, zoomIn, zoomOut]);
 
   useEffect(() => {
+    if (suspended) return;
     const node = stageRef.current;
     if (!node) return undefined;
     const handleWheel = (e) => {
@@ -571,7 +679,7 @@ function LightboxModal({
     };
     node.addEventListener('wheel', handleWheel, { passive: false });
     return () => node.removeEventListener('wheel', handleWheel);
-  }, []);
+  }, [suspended]);
 
   const handlePointerDown = (e) => {
     if (!plane?.available || loadFailed) return;
@@ -863,7 +971,7 @@ function LightboxModal({
               </button>
             </div>
           ) : (
-            <img
+            <PlaneImage
               key={`${plane.key}-${retryCount}`}
               src={fullSrc}
               alt={plane.title}
@@ -904,14 +1012,24 @@ function LightboxModal({
  * with lazy loading, zoom/pan lightbox, side-by-side compare mode, and individual downloads.
  * Sample images are strictly opt-in via demoMode; real submissions show explicit error/retry states.
  */
-export default function BitPlaneViewer({
+export default function BitPlaneViewer({ onRateLimit, ...props }) {
+  return (
+    <ReadLimitContext value={onRateLimit}>
+      <PlaneViewer {...props} />
+    </ReadLimitContext>
+  );
+}
+
+function PlaneViewer({
   toolResult = null,
   views = null,
   submissionId = '',
   fileBaseUrl = '',
   demoMode = false,
   onExitDemo = null,
+  suspended = false,
 }) {
+  const reportLimit = useContext(ReadLimitContext);
   const catalog = useMemo(
     () => buildPlaneCatalog({ toolResult, views, submissionId, fileBaseUrl, demoMode }),
     [toolResult, views, submissionId, fileBaseUrl, demoMode],
@@ -992,7 +1110,7 @@ export default function BitPlaneViewer({
   }, []);
 
   const handleDownload = useCallback(
-    async (plane) => {
+    async function download(plane) {
       if (!plane?.available) {
         setDownloadError({
           plane,
@@ -1005,6 +1123,9 @@ export default function BitPlaneViewer({
       try {
         await downloadPlaneImage(plane, submissionId);
       } catch (err) {
+        if (err.rateLimit && reportLimit?.(err.rateLimit, () => download(plane))) {
+          return;
+        }
         setDownloadError({
           plane,
           message: err?.message || `Failed to download ${plane.title}.`,
@@ -1013,7 +1134,7 @@ export default function BitPlaneViewer({
         setDownloadingKey((current) => (current === plane.key ? null : current));
       }
     },
-    [submissionId],
+    [submissionId, reportLimit],
   );
 
   const handleCompareReset = useCallback(() => {
@@ -1445,6 +1566,7 @@ export default function BitPlaneViewer({
       {lightboxIndex >= 0 && (
         <LightboxModal
           planes={catalog.items}
+          suspended={suspended}
           activeIndex={lightboxIndex}
           pixelated={pixelated}
           downloadingKey={downloadingKey}

@@ -1,3 +1,5 @@
+import { parseRateLimit } from '../lib/rateLimit.js';
+
 export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024; // 20 MB
 
 export const SUPPORTED_FORMATS = ['PNG', 'JPEG', 'BMP', 'GIF', 'WEBP', 'TIFF'];
@@ -187,13 +189,18 @@ function uploadWithXhr(endpoint, formData, onProgress) {
         xhr.status === 413
           ? 'File exceeds the server upload size limit (413 Payload Too Large).'
           : `Upload failed with status ${xhr.status}.`;
+      let body;
       try {
-        const body = JSON.parse(xhr.responseText || '{}');
+        body = JSON.parse(xhr.responseText || '{}');
         if (body.detail) message = body.detail;
       } catch {
         // Keep status message if response body is not JSON.
       }
-      reject(new Error(message));
+      const error = new Error(message);
+      if (xhr.status === 429) {
+        error.rateLimit = parseRateLimit(xhr.getResponseHeader('Retry-After'), body, 'upload');
+      }
+      reject(error);
     });
 
     xhr.addEventListener('error', () => {

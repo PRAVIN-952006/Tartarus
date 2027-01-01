@@ -15,6 +15,7 @@ from uuid import uuid4
 import httpx
 import pytest
 import redis.asyncio as aioredis
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
 from redis import Redis
@@ -22,9 +23,12 @@ from redis.exceptions import RedisError
 
 from app.api.deps import get_submission_repository, get_tool_result_repository
 from app.api.events import get_event_subscriber
+from app.api.events import router as events_router
+from app.api.submissions import router as submissions_router
 from app.config import settings
 from app.db.repository import SubmissionRepository, ToolResultRepository
 from app.main import app
+from app.middleware import ratelimit
 from app.models import Submission, ToolResult
 from app.services.events import (
     format_sse,
@@ -164,6 +168,47 @@ def _override_repos(
 def _clear_overrides():
     yield
     app.dependency_overrides.clear()
+
+
+def test_event_stream_reconnects_share_the_read_quota(monkeypatch):
+    redis_url = _require_or_skip_redis()
+    monkeypatch.setattr(ratelimit, "KEY_PREFIX", uuid4().hex)
+    config = settings.model_copy(update={"redis_url": redis_url, "read_rate_limit": "3/minute"})
+    api = FastAPI()
+    api.include_router(events_router, prefix="/api")
+    api.include_router(submissions_router, prefix="/api")
+    api.add_middleware(ratelimit.RateLimitMiddleware, config=config)
+    sub = _make_submission(status="completed")
+    submissions = _FakeSubmissionRepo({sub.id: sub})
+    api.dependency_overrides[get_submission_repository] = lambda: submissions
+    api.dependency_overrides[get_tool_result_repository] = lambda: _FakeToolResultRepo()
+    attempts = []
+
+    @asynccontextmanager
+    async def tracked_subscription(submission_id):
+        attempts.append(submission_id)
+        async with (
+            aioredis.from_url(redis_url) as client,
+            subscribe_submission_events(submission_id, redis_client=client) as pubsub,
+        ):
+            yield pubsub
+
+    api.dependency_overrides[get_event_subscriber] = lambda: tracked_subscription
+    path = f"/api/submissions/{sub.id}"
+    with TestClient(api) as client:
+        assert client.get(path).status_code == 200
+        for headers in ({}, {"Last-Event-ID": f"{sub.id}:snapshot:1"}):
+            with client.stream("GET", path + "/events", headers=headers) as response:
+                assert response.status_code == 200
+                assert response.headers["content-type"].startswith("text/event-stream")
+                frames = _parse_sse_frames(response.read().decode())
+                assert [f["event"] for f in frames if "event" in f] == ["snapshot", "done"]
+        assert attempts == [sub.id, sub.id]
+        blocked = client.get(path + "/events", headers={"Last-Event-ID": f"{sub.id}:done:2"})
+        assert blocked.status_code == 429
+        assert blocked.json()["scope"] == "reads"
+        assert int(blocked.headers["Retry-After"]) > 0
+        assert attempts == [sub.id, sub.id]
 
 
 def test_format_sse_frame() -> None:

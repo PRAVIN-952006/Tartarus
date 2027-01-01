@@ -244,10 +244,11 @@ function createFakeEnvironment() {
   };
 }
 
-function makeJsonResponse(body, status = 200) {
+function makeJsonResponse(body, status = 200, headers = {}) {
   return {
     ok: status >= 200 && status < 300,
     status,
+    headers: new Headers(headers),
     async json() {
       return body;
     },
@@ -463,6 +464,74 @@ describe('useSubmission hook lifecycle', () => {
   afterEach(() => {
     globalThis.window = originalWindow;
     globalThis.fetch = originalFetch;
+  });
+
+  it('retries only the blocked artifact after cooldown with one read available', async (t) => {
+    let now = 1000;
+    t.mock.method(Date, 'now', () => now);
+    let requests = 0;
+    globalThis.fetch = async () => {
+      requests++;
+      return makeJsonResponse({ submission_id: 'sub-A', status: 'done' });
+    };
+    const harness = createHookHarness(useSubmission, ['sub-A']);
+    await env.flushMicrotasks();
+    const snapshot = harness.current.submission;
+    assert.equal(snapshot.status, 'done');
+    const report = harness.current.reportReadLimit;
+    const until = Date.now() + 60000;
+    const retryArtifact = t.mock.fn();
+    const otherArtifact = t.mock.fn();
+    assert.equal(report({ scope: 'reads', until }, retryArtifact), true);
+    assert.equal(report({ scope: 'reads', until: until - 10000 }, otherArtifact), false);
+    assert.equal(harness.current.rateLimit.until, until);
+    harness.current.retry();
+    await env.advanceTimersByTime(POLL_INTERVAL_MS * 2);
+    assert.equal(requests, 1);
+    assert.equal(retryArtifact.mock.callCount(), 0);
+
+    now = until;
+    harness.current.retry();
+    await env.advanceTimersByTime(POLL_INTERVAL_MS * 2);
+    assert.equal(harness.current.rateLimit, null);
+    assert.equal(harness.current.submission, snapshot);
+    assert.equal(requests, 1);
+    assert.equal(retryArtifact.mock.callCount(), 1);
+    assert.equal(otherArtifact.mock.callCount(), 0);
+    harness.rerender('sub-B');
+    assert.equal(report({ scope: 'reads', until }, retryArtifact), false);
+    assert.equal(harness.current.rateLimit, null);
+    harness.unmount();
+  });
+
+  it('shows the read cooldown and clears it when leaving and returning to a submission', async () => {
+    const requests = [];
+    globalThis.fetch = async (url) => {
+      const id = url.split('/').at(-1);
+      requests.push(id);
+      if (requests.length === 1) {
+        return makeJsonResponse({ limit: '120/minute' }, 429, { 'Retry-After': '60' });
+      }
+      return makeJsonResponse({ submission_id: id, status: 'done' });
+    };
+
+    const harness = createHookHarness(useSubmission, ['sub-A']);
+    await env.flushMicrotasks();
+    assert.equal(harness.current.rateLimit?.rule, '120/minute');
+    assert.ok(harness.current.rateLimit.until > Date.now());
+    assert.equal(env.eventSources.length, 0);
+
+    await env.advanceTimersByTime(POLL_INTERVAL_MS * 2);
+    assert.deepEqual(requests, ['sub-A']);
+
+    harness.rerender('sub-B');
+    await env.flushMicrotasks();
+    assert.equal(harness.current.rateLimit, null);
+    harness.rerender('sub-A');
+    await env.flushMicrotasks();
+    assert.equal(harness.current.rateLimit, null);
+    assert.equal(harness.current.submission?.submission_id, 'sub-A');
+    harness.unmount();
   });
 
   it('isolates state when switching from submission A to B where B starts with no results', async () => {

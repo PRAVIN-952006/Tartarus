@@ -9,11 +9,13 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from filelock import AsyncFileLock
 from pymongo.errors import PyMongoError
+from redis.exceptions import RedisError
 from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import get_job_enqueuer, get_submission_repository
 from app.config import settings
 from app.db.repository import SubmissionRepository
+from app.middleware.ratelimit import unavailable
 from app.models import Submission
 from app.services.passwords import protect_password
 from app.services.storage import (
@@ -23,6 +25,7 @@ from app.services.storage import (
     safe_filename,
     stage_image,
 )
+from app.workers.queue import QueueFullError
 
 router = APIRouter(tags=["uploads"])
 logger = logging.getLogger(__name__)
@@ -85,7 +88,7 @@ async def upload_image(
                 mime=stored.mime,
                 size=stored.size,
                 created_at=now,
-                expires_at=now + timedelta(hours=24),
+                expires_at=now + timedelta(seconds=settings.submission_ttl_seconds),
                 options={
                     "deep": deep,
                     "password_fingerprint": password_fingerprint,
@@ -136,7 +139,7 @@ async def upload_image(
             if should_enqueue:
                 try:
                     await run_in_threadpool(enqueue, existing.id)
-                except Exception:
+                except Exception as exc:
                     logger.exception(
                         "Failed to enqueue analysis job for submission %s",
                         existing.id,
@@ -148,6 +151,8 @@ async def upload_image(
                             "Could not mark submission %s as failed after enqueue error",
                             existing.id,
                         )
+                    if isinstance(exc, (QueueFullError, RedisError)):
+                        return unavailable(isinstance(exc, QueueFullError))
                     raise HTTPException(
                         status_code=503,
                         detail="Unable to queue analysis job",

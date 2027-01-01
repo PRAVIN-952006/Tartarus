@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { parseRateLimit } from '../lib/rateLimit.js';
 
 export const TERMINAL_STATUSES = new Set(['done', 'completed', 'failed', 'expired']);
 export const POLL_INTERVAL_MS = 2000;
 export const MAX_SSE_RECONNECT_ATTEMPTS = 2;
 export const SSE_STABILITY_RESET_MS = 10000;
 
-const TRANSIENT_HTTP_STATUSES = new Set([408, 429]);
+const TRANSIENT_HTTP_STATUSES = new Set([408]);
 const MAX_BACKOFF_MS = 16000;
 const MAX_TRANSIENT_RETRIES = 5;
 
@@ -211,11 +212,24 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
   const [connectionMode, setConnectionMode] = useState('idle');
   const [errorDetail, setErrorDetail] = useState('');
   const [transientNotice, setTransientNotice] = useState('');
+  const [rateLimit, setRateLimit] = useState(null);
   const [reloadNonce, setReloadNonce] = useState(0);
 
+  const limitHandler = useRef(null);
+  const reportReadLimit = useCallback((limit, retryArtifact) => {
+    return limitHandler.current?.(submissionId, limit, retryArtifact);
+  }, [submissionId]);
+
   const retry = useCallback(() => {
+    if (rateLimit?.id === submissionId) {
+      if (rateLimit.until > Date.now()) return;
+      if (rateLimit.retryArtifact) {
+        rateLimit.retryArtifact();
+        return;
+      }
+    }
     setReloadNonce((n) => n + 1);
-  }, []);
+  }, [rateLimit, submissionId]);
 
   useEffect(() => {
     if (!submissionId || !enabled) {
@@ -223,6 +237,7 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
     }
 
     let disposed = false;
+    let rateLimited = false;
     let paused = false;
     let isTerminal = false;
     let eventSource = null;
@@ -271,6 +286,34 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
       closeEventSource();
       activeController?.abort();
       activeController = null;
+    };
+
+    // Artifact responses can exhaust the quota even after the terminal snapshot.
+    limitHandler.current = (id, limit, retryArtifact) => {
+      if (disposed || id !== submissionId) return false;
+      if (rateLimited) {
+        setRateLimit((previous) => previous && previous.until < limit.until
+          ? { ...previous, until: limit.until }
+          : previous);
+        return false;
+      }
+      rateLimited = true;
+      teardownAll();
+      setRateLimit({
+        ...limit,
+        id,
+        retryArtifact: retryArtifact && (() => {
+          if (disposed || !rateLimited) return;
+          rateLimited = false;
+          setRateLimit(null);
+          setFetchState('loaded');
+          retryArtifact();
+          if (!isTerminal) schedulePoll();
+        }),
+      });
+      setConnectionMode('closed');
+      if (!retryArtifact) setFetchState('rate_limited');
+      return true;
     };
 
     const schedulePoll = (delayMs = POLL_INTERVAL_MS) => {
@@ -410,9 +453,10 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
     };
 
     async function fetchSnapshot({ isPoll = false } = {}) {
-      if (disposed || paused) return;
+      if (disposed || paused || rateLimited) return;
 
       if (!isPoll) {
+        setRateLimit(null);
         setSubmission(null);
         setFetchState('loading');
         setErrorDetail('');
@@ -431,8 +475,9 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
 
         if (!res.ok) {
           let detail = `Server returned HTTP ${res.status}.`;
+          let payload;
           try {
-            const payload = await res.json();
+            payload = await res.json();
             if (payload?.detail && typeof payload.detail === 'string') {
               detail = payload.detail;
             }
@@ -440,6 +485,11 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
             // Keep default HTTP error text when response is not JSON.
           }
           if (disposed || paused || activeController !== controller) return;
+
+          if (res.status === 429) {
+            reportReadLimit(parseRateLimit(res.headers.get('Retry-After'), payload, 'reads'));
+            return;
+          }
 
           if (isTransientHttpStatus(res.status)) {
             handleTransientFailure(detail);
@@ -458,6 +508,7 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
         const data = await res.json();
         if (disposed || paused || activeController !== controller) return;
 
+        setRateLimit(null);
         transientFailures = 0;
         setSubmission((prev) => mergeSubmissionSnapshot(prev, data));
         setErrorDetail('');
@@ -524,6 +575,7 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
 
     return () => {
       disposed = true;
+      limitHandler.current = null;
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('pagehide', handlePageHide);
@@ -531,7 +583,7 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
       window.removeEventListener('beforeunload', handlePageHide);
       teardownAll();
     };
-  }, [submissionId, enabled, reloadNonce]);
+  }, [submissionId, enabled, reloadNonce, reportReadLimit]);
 
   const scopedSubmission =
     submission && (!submission.submission_id || submission.submission_id === submissionId)
@@ -544,6 +596,8 @@ export function useSubmission(submissionId, { enabled = true } = {}) {
     connectionMode: submissionId && enabled ? connectionMode : 'idle',
     errorDetail: submissionId && enabled ? errorDetail : '',
     transientNotice: submissionId && enabled ? transientNotice : '',
+    rateLimit: enabled && rateLimit?.id === submissionId ? rateLimit : null,
+    reportReadLimit,
     retry,
   };
 }

@@ -757,7 +757,13 @@ def test_worker_timeout_terminates_detached_run_tool_cli_process(
 def test_enqueue_submission_queues_only_submission_id() -> None:
     recorded: dict[str, Any] = {}
 
+    from unittest.mock import MagicMock
+
     class _FakeQueue:
+        key = "rq:queue:test"
+        connection = MagicMock()
+        connection.pipeline.return_value.__enter__.return_value.llen.return_value = 0
+
         def enqueue_call(self, **kwargs: Any) -> str:
             recorded.update(kwargs)
             return "job-123"
