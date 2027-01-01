@@ -847,13 +847,12 @@ def test_get_submission_status_api_states_and_progress(tmp_path: Path) -> None:
     assert r3.json()["status"] == "done"
     assert r3.json()["progress"] == 100
 
-    # Shared links need the same file details before, during and after analysis.
+    # Shared links only expose content metadata, regardless of analysis status.
     sub.status = "failed"
     failed = client.get("/api/submissions/sub-api")
     assert failed.json()["status"] == "failed"
     assert failed.json()["progress"] == 50  # Same as the live snapshot.
     metadata = {
-        "filename": sub.filename,
         "mime": sub.mime,
         "size": sub.size,
         "sha256": sub.sha256,
@@ -861,7 +860,7 @@ def test_get_submission_status_api_states_and_progress(tmp_path: Path) -> None:
     for response in (r1, r2, r3, failed):
         body = response.json()
         assert {key: body[key] for key in metadata} == metadata
-        assert {"encrypted_password", "options", "options_hash"}.isdisjoint(body)
+        assert {"filename", "encrypted_password", "options", "options_hash"}.isdisjoint(body)
 
     # Hide file details and results both at expiry and after an explicit status change.
     sub.status = "expired"
@@ -877,6 +876,7 @@ def test_get_submission_status_api_states_and_progress(tmp_path: Path) -> None:
     assert body4["total_tools"] == 0
     assert body4["results"] == []
     assert metadata.keys().isdisjoint(body4)
+    assert "filename" not in body4
     assert expired == body4
 
     class ExpiringRepo(InMemoryToolResultRepo):

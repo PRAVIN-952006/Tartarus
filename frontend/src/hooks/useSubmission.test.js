@@ -417,7 +417,7 @@ describe('useSubmission state reducers', () => {
   });
 
   it('keeps REST upload details through live updates and discards them on either expiry event', () => {
-    const upload = { filename: 'kite.png', mime: 'image/png', size: 12, sha256: 'a'.repeat(64) };
+    const upload = { mime: 'image/png', size: 12, sha256: 'a'.repeat(64) };
     const queued = { submission_id: 's', status: 'queued', total_tools: 2, ...upload };
     const running = mergeSubmissionSnapshot(queued, { submission_id: 's', status: 'running' });
     const partial = mergeToolResult(running, { result: { tool: 'file', status: 'ok' } });

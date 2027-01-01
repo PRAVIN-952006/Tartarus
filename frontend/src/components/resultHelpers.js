@@ -6,8 +6,25 @@ const text = (value) => (typeof value === 'string' ? value.trim() : '');
 const count = (value) => Number.isSafeInteger(value) && value >= 0;
 const flagPattern = /\b(?:flag|[a-z0-9_]{0,20}ctf|tartarus|htb|oc)\{[^{}\r\n]+\}/gi;
 
+// The same report can belong to many uploads. Only this history entry knows its name.
+export function uploadFilename(state, id, submission) {
+  const { uploadResult, uploadName } = state ?? {};
+  if (
+    !id ||
+    uploadResult?.submission_id !== id ||
+    submission?.submission_id !== id ||
+    submission.status === 'expired' ||
+    !text(uploadResult.sha256) ||
+    uploadResult.sha256 !== submission.sha256 ||
+    !text(uploadName)
+  ) {
+    return 'Untitled image';
+  }
+  return uploadName;
+}
+
 function fileDetails(data, results) {
-  // An extracted file can have its own name, size and digest. Only consult upload analyzers.
+  // An extracted file can have its own size and digest. Only consult upload analyzers.
   const sources = [data, data.file, data.file_info, data.hashes];
   for (const { tool, output } of results) {
     if (/^(file|file_size|file_info|hash|hashes|sha256)$/.test(text(tool))) {
@@ -17,7 +34,6 @@ function fileDetails(data, results) {
   const values = (...keys) => sources.flatMap((source) => keys.map((key) => source?.[key]));
   const size = values('size_bytes', 'size').find(count);
   return {
-    filename: values('filename', 'file_name').map(text).find(Boolean) || 'Untitled image',
     mime: values('mime_type', 'mime', 'file_type').map(text).find(Boolean) || 'Unknown type',
     size: size == null ? 'Size unknown' : formatBytes(size),
     sha256: values('sha256', 'sha_256')

@@ -6,6 +6,7 @@ import {
   normalizeSubmission,
   outputPages,
   planePreview,
+  uploadFilename,
 } from './resultHelpers.js';
 
 const normalize = (results, extra) => normalizeSubmission({ status: 'done', results, ...extra }, 'sub');
@@ -85,7 +86,36 @@ test('0 through 20 tools have independent stable keys, including repeated names'
   }
 });
 
-test('each metadata field independently prefers the actual upload to analyzer and extracted data', () => {
+test('two uploads can share one report without sharing their names', () => {
+  const uploadResult = { submission_id: 'sub', sha256: 'af'.repeat(32) };
+  const first = { uploadResult, uploadName: 'alice-private.png' };
+  const second = { uploadResult, uploadName: '文書 & notes.png' };
+  for (const status of ['queued', 'running', 'done', 'failed']) {
+    const report = { ...uploadResult, status, filename: first.uploadName };
+    assert.equal(uploadFilename(first, 'sub', report), first.uploadName);
+    assert.equal(uploadFilename(second, 'sub', report), second.uploadName);
+    assert.equal(uploadFilename(null, 'sub', report), 'Untitled image');
+    assert.equal(uploadFilename({ uploadResult: report }, 'sub', report), 'Untitled image');
+  }
+});
+
+test('a stale, incomplete or expired upload cannot label a different result', () => {
+  const report = { submission_id: 'sub', sha256: 'af'.repeat(32), status: 'done' };
+  const state = { uploadResult: report, uploadName: 'private.png' };
+  const name = (entry, data = report) => uploadFilename(entry, 'sub', data);
+  assert.equal(name({ uploadName: state.uploadName }), 'Untitled image');
+  assert.equal(name(state, null), 'Untitled image');
+  assert.equal(name(state, { ...report, sha256: undefined }), 'Untitled image');
+  assert.equal(name({ ...state, uploadResult: { ...report, submission_id: 'old' } }), 'Untitled image');
+  assert.equal(name(state, { ...report, submission_id: 'other' }), 'Untitled image');
+  assert.equal(name(state, { ...report, sha256: 'c'.repeat(64) }), 'Untitled image');
+  assert.equal(name(state, { ...report, status: 'expired' }), 'Untitled image');
+  for (const uploadName of [null, {}, '   ']) {
+    assert.equal(name({ ...state, uploadName }), 'Untitled image');
+  }
+});
+
+test('content metadata prefers the upload and ignores filenames from any shared source', () => {
   const sha256 = 'af'.repeat(32);
   const results = [
     { tool: 'outguess', output: { meta: { size_bytes: 600, filename: 'wrong', sha256: 'b'.repeat(64) } } },
@@ -94,13 +124,13 @@ test('each metadata field independently prefers the actual upload to analyzer an
     { tool: 'hash', output: { hashes: { sha256 } } },
   ];
   assert.deepEqual(normalize(results).file, {
-    filename: 'nested.png',
     mime: 'image/png',
     size: '1.5 KB',
     sha256,
   });
-  const upload = { filename: 'actual.jpg', mime: 'image/jpeg', size: 0, sha256: 'c'.repeat(64) };
-  assert.deepEqual(normalize(results, upload).file, { ...upload, size: '0 B' });
+  const upload = { mime: 'image/jpeg', size: 0, sha256: 'c'.repeat(64) };
+  const legacy = { ...upload, filename: 'private.jpg', file: { file_name: 'alias.jpg' } };
+  assert.deepEqual(normalize(results, legacy).file, { ...upload, size: '0 B' });
   assert.equal(normalize([], { size_bytes: 2 ** 20 }).file.size, '1.0 MB');
 });
 
@@ -281,7 +311,7 @@ test('expiry scrubs stale details and partial progress survives missing results'
     filename: 'sensitive.png',
   });
   assert.equal(result.file.sha256, undefined);
-  assert.notEqual(result.file.filename, 'sensitive.png');
+  assert.equal(Object.hasOwn(result.file, 'filename'), false);
   assert.deepEqual(result.files, []);
   assert.equal(normalize([], { status: 'running', completed_tools: 7 }).completed, 7);
   assert.equal(normalizeSubmission(null).tools.length, 0);

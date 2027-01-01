@@ -4,6 +4,7 @@ import os
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -13,7 +14,11 @@ from PIL import Image
 from pydantic import SecretStr
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
-from app.api.deps import get_job_enqueuer, get_submission_repository
+from app.api.deps import (
+    get_job_enqueuer,
+    get_submission_repository,
+    get_tool_result_repository,
+)
 from app.config import settings
 from app.db.repository import SUBMISSIONS, SubmissionRepository
 from app.main import app
@@ -189,17 +194,32 @@ def test_path_traversal_is_harmless(upload_client):
     assert submission.filename == "x.png"
 
 
-def test_identical_upload_is_deduplicated(upload_client):
+def test_identical_upload_is_deduplicated(upload_client, monkeypatch):
     client, repository, directory = upload_client
     content = image_bytes()
+    queued = []
+    tools = SimpleNamespace(list_for_submission=AsyncMock(return_value=[]))
+    app.dependency_overrides[get_job_enqueuer] = lambda: queued.append
+    monkeypatch.setitem(app.dependency_overrides, get_tool_result_repository, lambda: tools)
 
-    first = send_image(client, content)
-    second = send_image(client, content, "another.png")
+    first = send_image(client, content, "alice-private.png")
+    second = send_image(client, content, "bob-private.png")
 
     assert first.status_code == second.status_code == 200
     assert first.json() == second.json()
     assert len(repository.submissions) == 1
     assert len([p for p in directory.iterdir() if p.name != ".locks"]) == 1
+    submission_id = second.json()["submission_id"]
+    assert queued == [submission_id]
+
+    # Both uploaders and anyone opening the shared link download this same report.
+    report = client.get(f"/api/submissions/{submission_id}")
+    assert report.status_code == 200
+    assert report.json()["sha256"] == second.json()["sha256"]
+    for response in (first, second, report):
+        assert "alice-private.png" not in response.text
+        assert "bob-private.png" not in response.text
+        assert "filename" not in response.json()
 
 
 def test_different_options_create_new_submission(upload_client):

@@ -162,9 +162,9 @@ function Capture({ result, id, openPlanes, connectionMode, onRateLimit }) {
   );
 }
 
-export default function ResultSummary({ result, id, openPlanes, connectionMode, onRateLimit }) {
+export default function ResultSummary({ result, id, filename, tab, openPlanes, connectionMode, onRateLimit }) {
   const { file, planes } = result;
-  const { filename, mime, size, sha256 } = file;
+  const { mime, size, sha256 } = file;
   const { width, height } = planes?.raw.output?.meta || {};
   return (
     <>
@@ -216,7 +216,7 @@ export default function ResultSummary({ result, id, openPlanes, connectionMode, 
           <CopyButton
             className="btn btn-secondary btn-sm"
             label="Copy share link"
-            text={() => window.location.href}
+            text={() => window.location.origin + window.location.pathname + (tab ? '?tab=' + tab : '')}
           >
             Copy share link
           </CopyButton>

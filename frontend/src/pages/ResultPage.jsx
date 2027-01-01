@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo, useRef } from 'react';
-import { Link, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useParams, useSearchParams } from 'react-router-dom';
 import { motion as Motion, MotionConfig, useReducedMotion } from 'motion/react';
 import { FlaskConical, Loader2, RefreshCw } from 'lucide-react';
 import { usePageTitle } from '../hooks/usePageTitle';
@@ -9,7 +9,7 @@ import RateLimitedPage from './RateLimitedPage';
 import ResultSummary from '../components/ResultSummary';
 import { FilesPanel, PlanesPanel, ToolsPanel } from '../components/ResultPanels';
 import HexPanel from '../components/HexPanel';
-import { normalizeSubmission } from '../components/resultHelpers';
+import { normalizeSubmission, uploadFilename } from '../components/resultHelpers';
 import '../styles/results.css';
 
 const tabs = [
@@ -21,6 +21,7 @@ const tabs = [
 const ease = [0.16, 1, 0.3, 1];
 
 function ResultViews({ id, submission, connectionMode, demo, setDemo, onRateLimit, suspended }) {
+  const { state } = useLocation();
   const [params, setParams] = useSearchParams();
   const refs = useRef([]);
   const reduced = useReducedMotion();
@@ -41,7 +42,7 @@ function ResultViews({ id, submission, connectionMode, demo, setDemo, onRateLimi
   function select(index) {
     const next = new URLSearchParams(params);
     next.set('tab', tabs[index].id);
-    setParams(next, { replace: true });
+    setParams(next, { replace: true, state });
     refs.current[index].focus();
   }
 
@@ -72,6 +73,8 @@ function ResultViews({ id, submission, connectionMode, demo, setDemo, onRateLimi
       ) : (
         <ResultSummary
           result={result}
+          filename={uploadFilename(state, id, submission)}
+          tab={params.get('tab') === selected.id ? selected.id : null}
           id={id}
           openPlanes={openPlanes}
           connectionMode={connectionMode}
@@ -156,6 +159,7 @@ function ResultViews({ id, submission, connectionMode, demo, setDemo, onRateLimi
 }
 
 function Submission({ id, demo }) {
+  const { state } = useLocation();
   const [, setParams] = useSearchParams();
   const {
     submission, fetchState, connectionMode, errorDetail, transientNotice, rateLimit, reportReadLimit, retry,
@@ -171,7 +175,7 @@ function Submission({ id, demo }) {
         } else next.delete('demo');
         return next;
       },
-      { replace: true },
+      { replace: true, state },
     );
   }
 

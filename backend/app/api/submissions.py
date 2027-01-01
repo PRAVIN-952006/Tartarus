@@ -23,11 +23,10 @@ PublicSubmissionStatus = Literal["queued", "running", "done", "failed", "expired
 
 
 class SubmissionStatusResponse(BaseModel):
-    """Status and results, with file metadata only while the submission is available."""
+    """Deduplicated reports share content metadata, never an uploader's filename."""
 
     submission_id: str
     status: PublicSubmissionStatus
-    filename: str | None = None
     mime: str | None = None
     size: int | None = None
     sha256: str | None = None
@@ -145,7 +144,6 @@ async def get_submission_status(
     return SubmissionStatusResponse(
         submission_id=submission.id,
         status=status,
-        filename=submission.filename,
         mime=submission.mime,
         size=submission.size,
         sha256=submission.sha256,
