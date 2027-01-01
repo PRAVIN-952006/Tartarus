@@ -143,6 +143,63 @@ test('metadata-only flags outside the preview are deduplicated and ranked above 
   assert.deepEqual(flagged('team{yes}', result.tools[2].highlights), ['team{yes}']);
 });
 
+test('a flag inside a URL on page two stays a separate jump target in either metadata order', () => {
+  const flag = 'flag{abc}';
+  const url = 'https://example.org/' + flag;
+  const text = 'empty\r\n'.repeat(120) + 'hint ' + url;
+  const items = [
+    { kind: 'url', value: url },
+    { kind: 'flag', value: flag, confidence: 'high' },
+    { kind: 'field', value: 'hint' },
+  ];
+  for (const highlights of [items, [...items].reverse(), [items[0], items[2]]]) {
+    const result = tool({ status: 'ok', output: { text, meta: { highlights } } });
+    assert.deepEqual(result.flags, [flag]);
+    const [first, second] = outputPages(result.output, result.highlights);
+    const line = second.lines.join('\n');
+    const marks = flagged(line, result.highlights, second.spans);
+    assert.deepEqual(marks, ['hint', flag]);
+    assert.equal(first.flagIndex, -1);
+    assert.equal(marks[second.flagIndex], flag);
+    assert.equal(highlightParts(line, result.highlights, second.spans).join(''), line);
+    assert.equal(result.output, text);
+  }
+});
+
+test('literal flags outrank enclosing and crossing findings at a page boundary', () => {
+  const flag = 'team.[special]+';
+  const text = ' '.repeat(32758) + 'url/' + flag + '/end';
+  const highlights = [
+    { kind: 'field', value: flag + '/end' },
+    { kind: 'url', value: 'url/' + flag.slice(0, 8) },
+    { kind: 'flag', value: flag, confidence: 'low' },
+    { kind: 'flag', value: flag, confidence: 'low' },
+  ];
+  const result = tool({ status: 'ok', output: { text, meta: { highlights } } });
+  assert.deepEqual(result.weak, [flag]);
+  const pages = outputPages(text, result.highlights);
+  assert.equal(pages.length, 2);
+  assert.equal(pages.flatMap((page) => page.lines).join(''), text);
+  assert.equal(pages[0].flagIndex, -1);
+  const [line] = pages[1].lines;
+  const marks = flagged(line, result.highlights, pages[1].spans);
+  assert.deepEqual(marks, [flag]);
+  assert.equal(marks[pages[1].flagIndex], flag);
+});
+
+test('adjacent, repeated flags follow text order on long lines regardless of metadata order', () => {
+  const flags = ['CTF{second}', 'CTF{first}'];
+  const pair = flags[1] + flags[0];
+  const output = pair.repeat(6000);
+  const result = tool({ status: 'ok', flags, output, findings: [pair] });
+  const pages = outputPages(output, result.highlights);
+  assert.ok(pages.every((page) => page.flagIndex === 0 && page.size <= 32768));
+  const marks = pages.flatMap((page) => flagged(page.lines[0], result.highlights, page.spans));
+  assert.equal(marks.length, 12000);
+  assert.deepEqual(marks.slice(0, 4), [flags[1], flags[0], flags[1], flags[0]]);
+  assert.equal(marks.join(''), output);
+});
+
 test('10,000 lines keep CRLF, whitespace and the last flag intact for copying', () => {
   const raw = '  text \r\n'.repeat(9999) + 'HTB{last}\r\n';
   const result = tool({ status: 'ok', output: { text: raw } });

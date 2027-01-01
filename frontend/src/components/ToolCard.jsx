@@ -27,35 +27,24 @@ function Highlighted({ value, highlights, spans }) {
 }
 
 function Output({ tool }) {
-  const { output, name, highlights, flags, weak } = tool;
+  const { output, name, highlights } = tool;
   const pages = useMemo(() => outputPages(output, highlights), [output, highlights]);
   const [index, setIndex] = useState(0);
   const current = Math.min(index, pages.length - 1);
-  const hits = useMemo(() => {
-    if (pages.length < 2 || (!flags.length && !weak.length)) return [];
-    const values = new Set([...flags, ...weak]);
-    return pages.flatMap(({ lines, spans }, page) => {
-      const parts = highlightParts(lines.join('\n'), highlights, spans);
-      const flag = parts.find((part, i) => i % 2 && values.has(part));
-      return flag ? [{ page, flag }] : [];
-    });
-  }, [pages, highlights, flags, weak]);
-  const hit = hits.find((item) => item.page > current) ?? hits[0];
+  const { first, lines, spans, flagIndex } = pages[current];
+  const next = pages.findIndex((page, i) => i > current && page.flagIndex >= 0);
+  const hit = next < 0 ? pages.findIndex((page) => page.flagIndex >= 0) : next;
   const region = useRef(null);
-  const jumping = useRef(null);
+  const jumping = useRef(false);
 
   useLayoutEffect(() => {
-    const flag = jumping.current;
-    if (!flag) return;
-    jumping.current = null;
+    if (!jumping.current) return;
+    jumping.current = false;
     region.current.focus({ preventScroll: true });
-    const match = Array.from(region.current.querySelectorAll('mark')).find(
-      (mark) => mark.textContent === flag,
-    );
+    const match = region.current.getElementsByTagName('mark')[flagIndex];
     match?.scrollIntoView({ block: 'center', inline: 'center' });
-  }, [current]);
+  }, [current, flagIndex]);
 
-  const { first, lines, spans } = pages[current];
   const numbers = lines.map((_, i) => first + i).join('\n');
 
   return (
@@ -85,13 +74,13 @@ function Output({ tool }) {
           >
             Previous
           </button>
-          {hit && hit.page !== current && (
+          {hit >= 0 && hit !== current && (
             <button
               type="button"
               className="text-crimson underline"
               onClick={() => {
-                jumping.current = hit.flag;
-                setIndex(hit.page);
+                jumping.current = true;
+                setIndex(hit);
               }}
             >
               Go to flag

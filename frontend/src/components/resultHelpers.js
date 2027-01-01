@@ -75,7 +75,7 @@ function evidence(result, summary, output) {
   return {
     flags: [...flags],
     weak: [...weak],
-    highlights: [...highlights],
+    highlights: Array.from(highlights, (value) => ({ value, flag: flags.has(value) || weak.has(value) })),
     found:
       flags.size > 0 ||
       weak.size > 0 ||
@@ -85,28 +85,42 @@ function evidence(result, summary, output) {
   };
 }
 
-// Treat analyzer values as literals, including brackets and other regex syntax.
 function flagRanges(line, values = []) {
-  const spans = Array.from(line.matchAll(flagPattern), (match) => [
-    match.index,
-    match.index + match[0].length,
-  ]);
-  for (const value of values) {
+  const spans = Array.from(line.matchAll(flagPattern), (match) => ({
+    start: match.index,
+    end: match.index + match[0].length,
+    flag: true,
+  }));
+  for (const item of values) {
+    const value = typeof item === 'string' ? item : item?.value;
     if (!value) continue;
+    // Analyzer strings are literals, even when they contain regex metacharacters.
     let start = line.indexOf(value);
     while (start !== -1) {
-      spans.push([start, start + value.length]);
+      spans.push({ start, end: start + value.length, flag: item.flag });
       start = line.indexOf(value, start + value.length);
     }
   }
-  return spans.sort(([a, endA], [b, endB]) => a - b || endB - endA);
+
+  // Resolve overlaps before pagination. Keep the earliest, longest match at a
+  // given start, but never let a URL or other finding swallow a flag.
+  spans.sort((a, b) => a.start - b.start || b.end - a.end);
+  const matches = [];
+  for (const span of spans) {
+    const previous = matches.at(-1);
+    if (previous && span.start < previous.end) {
+      if (previous.flag || !span.flag) continue;
+      matches.pop();
+    }
+    matches.push(span);
+  }
+  return matches;
 }
 
 export function highlightParts(line, values, spans = flagRanges(line, values)) {
   const parts = [];
   let cursor = 0;
-  for (const [start, end] of spans) {
-    if (start < cursor) continue;
+  for (const { start, end } of spans) {
     parts.push(line.slice(cursor, start), line.slice(start, end));
     cursor = end;
   }
@@ -241,13 +255,13 @@ export function outputPages(raw, highlights = []) {
     while (start < line.length) {
       let end = Math.min(start + limit, line.length);
       const spans = [];
-      while (next < ranges.length && ranges[next][0] < end) {
-        const [left, right] = ranges[next];
+      while (next < ranges.length && ranges[next].start < end) {
+        const { start: left, end: right, flag } = ranges[next];
         if (right > end && left > start && right - left <= limit) {
           end = left;
           break;
         }
-        spans.push([Math.max(0, left - start), Math.min(end, right) - start]);
+        spans.push({ start: Math.max(0, left - start), end: Math.min(end, right) - start, flag });
         if (right > end) break;
         next++;
       }
@@ -255,6 +269,11 @@ export function outputPages(raw, highlights = []) {
       pages.push({ first: index + 1, lines: [line.slice(start, end)], size: end - start, spans });
       start = end;
     }
+  }
+  // The jump target is the ordinal of a rendered mark, including clipped flags.
+  for (const page of pages) {
+    page.spans ??= flagRanges(page.lines.join('\n'), highlights);
+    page.flagIndex = page.spans.findIndex((span) => span.flag);
   }
   return pages;
 }
