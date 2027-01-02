@@ -77,6 +77,14 @@ class Budget:
     consumed: int = 0
     entries: int = 0
     deadline: float | None = None
+    fragment_candidates: int = 0
+
+    def count_fragment_candidate(self) -> None:
+        """Share the scan limit across fragment runs, including empty archives."""
+        self.check_deadline()
+        self.fragment_candidates += 1
+        if self.fragment_candidates > _MAX_CANDIDATES:
+            raise UnsafeCarving("Archive candidate limit exceeded")
 
     def check_deadline(self) -> None:
         if self.deadline is not None and time.monotonic() > self.deadline:
@@ -1138,13 +1146,25 @@ def extract_compressed_stream(
                 head = combined.read(512)
                 if not head:
                     break
-                if head.startswith(_ZIP_END):
+                if head == bytes(512):
+                    # An empty TAR needs two zero records. Any further full
+                    # zero records belong to its optional record padding.
+                    if combined.read(512) != bytes(512):
+                        break
+                    artifacts.budget.count_fragment_candidate()
+                    cursor += 1024
+                    while combined.read(512) == bytes(512):
+                        cursor += 512
+                    extracted_any = True
+                elif head.startswith(_ZIP_END):
+                    artifacts.budget.count_fragment_candidate()
                     size = _empty_zip_size(head, combined.total_size - cursor)
                     if size is None:
                         raise UnsafeCarving("Invalid empty ZIP end record")
                     cursor += size
                     extracted_any = True
                 elif head.startswith(_ZIP_START):
+                    artifacts.budget.count_fragment_candidate()
                     end = _find_zip_end_at(
                         combined, combined.total_size, cursor, artifacts.budget
                     )
@@ -1166,6 +1186,7 @@ def extract_compressed_stream(
                     cursor = end
                     extracted_any = True
                 elif is_valid_tar_header(head, 0):
+                    artifacts.budget.count_fragment_candidate()
                     end = _find_tar_end_at(
                         combined, combined.total_size, cursor, artifacts.budget
                     )
@@ -1194,6 +1215,7 @@ def extract_compressed_stream(
                             break
                     if sub_kind is None:
                         break
+                    artifacts.budget.count_fragment_candidate()
                     sub = _SubStream(
                         combined, cursor, combined.total_size - cursor, artifacts.budget
                     )
@@ -1270,6 +1292,7 @@ def extract_compressed_stream(
             if complete_kind is not None:
                 max_height = max(max_height, _flush_fragments(pending_fragments, after_tar=after_tar))
                 pending_fragments.clear()
+                artifacts.budget.count_fragment_candidate()
                 after_tar = complete_kind == "tar"
                 max_height = max(
                     max_height,

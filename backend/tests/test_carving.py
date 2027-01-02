@@ -1519,6 +1519,50 @@ class ArchiveAndStreamCarvingTests(unittest.TestCase):
         self.assert_no_artifacts()
 
 
+    def test_fragment_candidate_budget_includes_empty_zips(self):
+        prefix = make_png()
+        empty = make_zip([])
+        first = make_zip([("a", b"first")])
+        last = make_tar([("b", b"last")])
+        cases = [
+            ("limit", [empty * 100], "found"),
+            ("over", [empty * 101], "error"),
+            ("mixed", [first + empty * 98 + last], "found"),
+            ("mixed-over", [first + empty * 101 + last], "error"),
+            ("separate-runs", [empty * 50, first, empty * 50], "error"),
+        ]
+        for kind, compress in (("gzip", gzip.compress), ("bzip2", bz2.compress), ("xz", lzma.compress)):
+            for label, parts, expected in cases:
+                with self.subTest(kind=kind, case=label):
+                    self.results = self.root / f"{kind}-{label}"
+                    commands = MockCommands(extra_signatures=[(len(prefix), f"{kind} compressed data")])
+                    result = self.run_mocked(prefix + b"".join(map(compress, parts)), commands)
+                    self.assertEqual(result.status, expected, result.summary)
+                    if expected == "error":
+                        self.assertIn("candidate", result.summary)
+                        self.assert_no_artifacts()
+
+    def test_empty_tar_between_zip_and_tar(self):
+        prefix = make_png()
+        first = make_zip([("first.txt", b"first")])
+        last = make_tar([("last.txt", b"last")])
+        empty = make_tar([])
+        cases = [
+            [first + empty + last],
+            [first[:45], first[45:] + empty + last[:600], last[600:]],
+            [first + empty[:700], empty[700:1024] + last],
+        ]
+        for kind, compress in (("gzip", gzip.compress), ("bzip2", bz2.compress), ("xz", lzma.compress)):
+            for index, parts in enumerate(cases):
+                with self.subTest(kind=kind, case=index):
+                    self.results = self.root / f"{kind}-{index}"
+                    commands = MockCommands(extra_signatures=[(len(prefix), f"{kind} compressed data")])
+                    result = self.run_mocked(prefix + b"".join(map(compress, parts)), commands)
+                    self.assertEqual(result.status, "found", result.summary)
+                    files = self.recovered_bytes(result)
+                    self.assertEqual(files.count(b"first"), 1)
+                    self.assertEqual(files.count(b"last"), 1)
+
     def test_invalid_empty_zip_after_tar_rolls_back(self):
         prefix = make_png()
         first = make_tar([("first.txt", b"first")])
