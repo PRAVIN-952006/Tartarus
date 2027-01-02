@@ -1519,5 +1519,42 @@ class ArchiveAndStreamCarvingTests(unittest.TestCase):
         self.assert_no_artifacts()
 
 
+    def test_invalid_empty_zip_after_tar_rolls_back(self):
+        prefix = make_png()
+        first = make_tar([("first.txt", b"first")])
+        empty = make_zip([])
+        for invalid in (empty[:-1], empty[:-2] + b"\x01\x00", empty[:4] + b"\x01" + empty[5:]):
+            with self.subTest(record=invalid):
+                commands = MockCommands(extra_signatures=[(len(prefix), "gzip compressed data")])
+                result = self.run_mocked(prefix + gzip.compress(first + invalid), commands)
+                self.assertEqual(result.status, "error")
+                self.assert_no_artifacts()
+
+    def test_tar_padding_and_empty_zip_between_archives(self):
+        prefix = make_png()
+        first = make_tar([("first.txt", b"first")])
+        second = make_tar([("second.txt", b"second")])
+        cases = {
+            f"padding-{cut}": [first[:cut], first[cut:], second[:600], second[600:]]
+            for cut in (1536, 2048, 4096, 8192)
+        }
+        for comment in (b"", b"archive comment"):
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w") as empty:
+                empty.comment = comment
+            cases[f"empty-{len(comment)}"] = [first + buffer.getvalue() + second]
+
+        for kind, compress in (("gzip", gzip.compress), ("bzip2", bz2.compress), ("xz", lzma.compress)):
+            for label, parts in cases.items():
+                with self.subTest(kind=kind, case=label):
+                    self.results = self.root / f"{kind}-{label}"
+                    commands = MockCommands(extra_signatures=[(len(prefix), f"{kind} compressed data")])
+                    result = self.run_mocked(prefix + b"".join(map(compress, parts)), commands)
+                    self.assertEqual(result.status, "found", result.summary)
+                    files = self.recovered_bytes(result)
+                    self.assertEqual(files.count(b"first"), 1)
+                    self.assertEqual(files.count(b"second"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

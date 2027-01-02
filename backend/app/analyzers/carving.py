@@ -1007,6 +1007,16 @@ def _find_tar_end_at(raw_stream, total_size: int, start: int, budget: Budget) ->
     return end
 
 
+def _empty_zip_size(head: bytes, remaining: int) -> int | None:
+    """An empty ZIP consists of a single end record and its bounded comment."""
+    if len(head) < 22 or not head.startswith(_ZIP_END):
+        return None
+    if head[4:20] != bytes(16):
+        return None
+    size = 22 + struct.unpack_from("<H", head, 20)[0]
+    return size if size <= remaining else None
+
+
 def _is_complete_archive(path: Path, budget: Budget) -> str | None:
     """Return 'zip' or 'tar' only when path is a single complete standalone archive."""
     budget.check_deadline()
@@ -1019,19 +1029,8 @@ def _is_complete_archive(path: Path, budget: Budget) -> str | None:
             if _find_zip_end_at(stream, file_size, 0, budget) == file_size:
                 return "zip"
             return None
-        if head.startswith(_ZIP_END) and file_size >= 22:
-            disk, central_disk, disk_entries, entries, cd_size, _, comment_len = (
-                struct.unpack_from("<4H2IH", head, 4)
-            )
-            if (
-                not disk
-                and not central_disk
-                and disk_entries == entries == 0
-                and cd_size == 0
-                and 22 + comment_len == file_size
-            ):
-                return "zip"
-            return None
+        if _empty_zip_size(head, file_size) == file_size:
+            return "zip"
         if is_valid_tar_header(head, 0):
             if file_size < 1024 or file_size % 512 != 0:
                 return None
@@ -1121,12 +1120,17 @@ def extract_compressed_stream(
         if not peek or not validate_stream_magic(peek, 0, kind):
             break
 
-    def _flush_fragments(fragments: list[Path]) -> int:
+    def _flush_fragments(fragments: list[Path], *, after_tar: bool = False) -> int:
         if not fragments:
             return 1
         with _ConcatStream(fragments, artifacts.budget) as combined:
             cursor = 0
             max_sub_height = 1
+            # A complete TAR may end exactly at a compressor boundary while
+            # more zero-filled record padding follows in the next member.
+            if after_tar:
+                while combined.read(512) == bytes(512):
+                    cursor += 512
             extracted_any = False
             while cursor < combined.total_size:
                 artifacts.budget.check_deadline()
@@ -1134,7 +1138,13 @@ def extract_compressed_stream(
                 head = combined.read(512)
                 if not head:
                     break
-                if head.startswith(_ZIP_START):
+                if head.startswith(_ZIP_END):
+                    size = _empty_zip_size(head, combined.total_size - cursor)
+                    if size is None:
+                        raise UnsafeCarving("Invalid empty ZIP end record")
+                    cursor += size
+                    extracted_any = True
+                elif head.startswith(_ZIP_START):
                     end = _find_zip_end_at(
                         combined, combined.total_size, cursor, artifacts.budget
                     )
@@ -1254,11 +1264,13 @@ def extract_compressed_stream(
         max_height = max(max_height, _flush_fragments(member_paths))
     elif len(member_paths) > 1:
         pending_fragments: list[Path] = []
+        after_tar = False
         for member_path in member_paths:
             complete_kind = _is_complete_archive(member_path, artifacts.budget)
             if complete_kind is not None:
-                max_height = max(max_height, _flush_fragments(pending_fragments))
+                max_height = max(max_height, _flush_fragments(pending_fragments, after_tar=after_tar))
                 pending_fragments.clear()
+                after_tar = complete_kind == "tar"
                 max_height = max(
                     max_height,
                     1 + extract_archive(
@@ -1271,7 +1283,7 @@ def extract_compressed_stream(
                 )
             else:
                 pending_fragments.append(member_path)
-        max_height = max(max_height, _flush_fragments(pending_fragments))
+        max_height = max(max_height, _flush_fragments(pending_fragments, after_tar=after_tar))
     return max_height, pos - start_pos
 
 
