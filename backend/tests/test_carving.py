@@ -1519,6 +1519,54 @@ class ArchiveAndStreamCarvingTests(unittest.TestCase):
         self.assert_no_artifacts()
 
 
+    def test_member_boundary_inside_outer_archive(self):
+        prefix = make_png()
+        secret, sibling = b"nested payload", b"sibling payload"
+        cases = {}
+        for label, make_inner in (("zip", make_zip), ("tar", make_tar)):
+            inner = make_inner([("inner.txt", secret)])
+            entries = [("child", inner), ("sibling.txt", sibling)]
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_STORED) as archive:
+                for name, data in entries:
+                    archive.writestr(name, data)
+            for outer_kind, outer in (("tar", make_tar(entries)), ("zip", buffer.getvalue())):
+                start = outer.index(inner)
+                cases[f"{outer_kind}-{label}"] = [outer[:start], inner, outer[start + len(inner):]]
+
+        for kind, compress in (("gzip", gzip.compress), ("bzip2", bz2.compress), ("xz", lzma.compress)):
+            for label, parts in cases.items():
+                with self.subTest(kind=kind, case=label):
+                    self.results = self.root / f"{kind}-{label}"
+                    commands = MockCommands(extra_signatures=[(len(prefix), f"{kind} compressed data")])
+                    result = self.run_mocked(prefix + b"".join(map(compress, parts)), commands)
+                    self.assertEqual(result.status, "found", result.summary)
+                    files = self.recovered_bytes(result)
+                    self.assertEqual(files.count(secret), 1)
+                    self.assertEqual(files.count(sibling), 1)
+
+    def test_plain_member_between_archives_preserves_next_split_archive(self):
+        prefix = make_png()
+        first = make_zip([("one", b"first")])
+        last = make_tar([("two", b"second")])
+        cases = [
+            [first, b"plain text", last[:600], last[600:]],
+            [first, bytes(512), last],
+            [first, b"plain", make_zip([]) + last],
+            [b"prefix" + first[:40], first[40:], last],
+            [b"prefix" + first[:-22], first[-22:], last],
+        ]
+        for kind, compress in (("gzip", gzip.compress), ("bzip2", bz2.compress), ("xz", lzma.compress)):
+            for index, parts in enumerate(cases):
+                with self.subTest(kind=kind, case=index):
+                    self.results = self.root / f"{kind}-{index}"
+                    commands = MockCommands(extra_signatures=[(len(prefix), f"{kind} compressed data")])
+                    result = self.run_mocked(prefix + b"".join(map(compress, parts)), commands)
+                    self.assertEqual(result.status, "found", result.summary)
+                    files = self.recovered_bytes(result)
+                    for expected in (b"first", b"second", *parts):
+                        self.assertEqual(files.count(expected), 1)
+
     def test_fragment_candidate_budget_includes_empty_zips(self):
         prefix = make_png()
         empty = make_zip([])

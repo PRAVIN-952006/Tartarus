@@ -761,6 +761,11 @@ class _ConcatStream(io.IOBase):
             self._current_index = index
         return self._current_file
 
+    def member_end(self, pos: int) -> int:
+        """Return the next compressor boundary after a non-archive region."""
+        index = self._member_index_for_pos(pos)
+        return self._starts[index] + self._sizes[index]
+
     def _member_index_for_pos(self, pos: int) -> int:
         lo, hi = 0, len(self._starts)
         while lo + 1 < hi:
@@ -1025,29 +1030,6 @@ def _empty_zip_size(head: bytes, remaining: int) -> int | None:
     return size if size <= remaining else None
 
 
-def _is_complete_archive(path: Path, budget: Budget) -> str | None:
-    """Return 'zip' or 'tar' only when path is a single complete standalone archive."""
-    budget.check_deadline()
-    file_size = path.stat().st_size
-    if file_size == 0:
-        return None
-    with path.open("rb") as stream:
-        head = stream.read(512)
-        if head.startswith(_ZIP_START):
-            if _find_zip_end_at(stream, file_size, 0, budget) == file_size:
-                return "zip"
-            return None
-        if _empty_zip_size(head, file_size) == file_size:
-            return "zip"
-        if is_valid_tar_header(head, 0):
-            if file_size < 1024 or file_size % 512 != 0:
-                return None
-            if _find_tar_end_at(stream, file_size, 0, budget) == file_size:
-                return "tar"
-            return None
-    return None
-
-
 def extract_archive_stream(
     raw_stream,
     total_size: int,
@@ -1128,186 +1110,136 @@ def extract_compressed_stream(
         if not peek or not validate_stream_magic(peek, 0, kind):
             break
 
-    def _flush_fragments(fragments: list[Path], *, after_tar: bool = False) -> int:
-        if not fragments:
-            return 1
-        with _ConcatStream(fragments, artifacts.budget) as combined:
-            cursor = 0
-            max_sub_height = 1
-            # A complete TAR may end exactly at a compressor boundary while
-            # more zero-filled record padding follows in the next member.
-            if after_tar:
-                while combined.read(512) == bytes(512):
-                    cursor += 512
-            extracted_any = False
-            while cursor < combined.total_size:
-                artifacts.budget.check_deadline()
-                combined.seek(cursor)
-                head = combined.read(512)
-                if not head:
-                    break
-                if head == bytes(512):
-                    # An empty TAR needs two zero records. Any further full
-                    # zero records belong to its optional record padding.
-                    if combined.read(512) != bytes(512):
-                        break
-                    artifacts.budget.count_fragment_candidate()
-                    cursor += 1024
-                    while combined.read(512) == bytes(512):
-                        cursor += 512
-                    extracted_any = True
-                elif head.startswith(_ZIP_END):
-                    artifacts.budget.count_fragment_candidate()
-                    size = _empty_zip_size(head, combined.total_size - cursor)
-                    if size is None:
-                        raise UnsafeCarving("Invalid empty ZIP end record")
-                    cursor += size
-                    extracted_any = True
-                elif head.startswith(_ZIP_START):
-                    artifacts.budget.count_fragment_candidate()
-                    end = _find_zip_end_at(
-                        combined, combined.total_size, cursor, artifacts.budget
-                    )
-                    if end is None or end <= cursor:
-                        break
-                    sub = _SubStream(combined, cursor, end - cursor, artifacts.budget)
-                    max_sub_height = max(
-                        max_sub_height,
-                        1
-                        + extract_archive_stream(
-                            sub,
-                            sub.total_size,
-                            artifacts,
-                            depth + 1,
-                            kind="zip",
-                            original_name=output_name,
-                        ),
-                    )
-                    cursor = end
-                    extracted_any = True
-                elif is_valid_tar_header(head, 0):
-                    artifacts.budget.count_fragment_candidate()
-                    end = _find_tar_end_at(
-                        combined, combined.total_size, cursor, artifacts.budget
-                    )
-                    if end is None or end <= cursor:
-                        break
-                    sub = _SubStream(combined, cursor, end - cursor, artifacts.budget)
-                    max_sub_height = max(
-                        max_sub_height,
-                        1
-                        + extract_archive_stream(
-                            sub,
-                            sub.total_size,
-                            artifacts,
-                            depth + 1,
-                            kind="tar",
-                            original_name=output_name,
-                        ),
-                    )
-                    cursor = end
-                    extracted_any = True
-                else:
-                    sub_kind = None
-                    for candidate_kind in ("xz", "gzip", "bz2"):
-                        if validate_stream_magic(head, 0, candidate_kind):
-                            sub_kind = candidate_kind
-                            break
-                    if sub_kind is None:
-                        break
-                    artifacts.budget.count_fragment_candidate()
-                    sub = _SubStream(
-                        combined, cursor, combined.total_size - cursor, artifacts.budget
-                    )
-                    sub_height, consumed = extract_compressed_stream(
-                        sub,
-                        sub_kind,
-                        artifacts,
-                        output_name=_decompressed_name(output_name or "archive", sub_kind),
-                        tool=sub_kind,
-                        depth=depth + 1,
-                    )
-                    if consumed <= 0:
-                        break
-                    max_sub_height = max(max_sub_height, 1 + sub_height)
-                    cursor += consumed
-                    extracted_any = True
+    # Compression boundaries can coincide with a nested file. Resolve the
+    # enclosing archive first, even when one member is a valid archive alone.
+    with _ConcatStream(member_paths, artifacts.budget) as combined:
+        height = _scan_members(combined, artifacts, depth, output_name)
+    return height, pos - start_pos
 
-            if extracted_any:
-                if cursor < combined.total_size:
-                    tail = _SubStream(
-                        combined, cursor, combined.total_size - cursor, artifacts.budget
-                    )
-                    tail_kind = detect_archive_kind_stream(tail)
-                    if tail_kind is not None:
-                        max_sub_height = max(
-                            max_sub_height,
-                            1
-                            + extract_archive_stream(
-                                tail,
-                                tail.total_size,
-                                artifacts,
-                                depth + 1,
-                                kind=tail_kind,
-                                original_name=output_name,
-                            ),
-                        )
-                return max_sub_height
 
-            combined_kind = detect_archive_kind_stream(combined)
-            if combined_kind is not None:
-                return 1 + extract_archive_stream(
-                    combined,
-                    combined.total_size,
+def _scan_members(
+    combined: _ConcatStream,
+    artifacts: Artifacts,
+    depth: int,
+    output_name: str,
+) -> int:
+    """Expand consecutive archives in logical byte order without restaging."""
+    cursor = 0
+    max_sub_height = 1
+    opaque_start = 0
+    while cursor < combined.total_size:
+        artifacts.budget.check_deadline()
+        combined.seek(cursor)
+        head = combined.read(512)
+        if not head:
+            break
+        if head == bytes(512) and combined.read(512) == bytes(512):
+            # Two zero records mark an empty TAR. A single zero block
+            # may instead be a plain member before another archive.
+            artifacts.budget.count_fragment_candidate()
+            cursor += 1024
+            while combined.read(512) == bytes(512):
+                cursor += 512
+        elif head.startswith(_ZIP_END) and (
+            opaque_start == cursor or head[4:20] == bytes(16)
+        ):
+            artifacts.budget.count_fragment_candidate()
+            size = _empty_zip_size(head, combined.total_size - cursor)
+            if size is None:
+                raise UnsafeCarving("Invalid empty ZIP end record")
+            cursor += size
+        elif head.startswith(_ZIP_START):
+            artifacts.budget.count_fragment_candidate()
+            end = _find_zip_end_at(
+                combined, combined.total_size, cursor, artifacts.budget
+            )
+            if end is None or end <= cursor:
+                break
+            sub = _SubStream(combined, cursor, end - cursor, artifacts.budget)
+            max_sub_height = max(
+                max_sub_height,
+                1
+                + extract_archive_stream(
+                    sub,
+                    sub.total_size,
                     artifacts,
                     depth + 1,
-                    kind=combined_kind,
+                    kind="zip",
                     original_name=output_name,
-                )
-        frag_height = 1
-        for frag_path in fragments:
-            nested_kind = detect_archive_kind(frag_path)
-            if nested_kind is not None:
-                frag_height = max(
-                    frag_height,
-                    1
-                    + extract_archive(
-                        frag_path,
-                        artifacts,
-                        depth + 1,
-                        kind=nested_kind,
-                        original_name=output_name,
-                    ),
-                )
-        return frag_height
+                ),
+            )
+            cursor = end
+        elif is_valid_tar_header(head, 0):
+            artifacts.budget.count_fragment_candidate()
+            end = _find_tar_end_at(
+                combined, combined.total_size, cursor, artifacts.budget
+            )
+            if end is None or end <= cursor:
+                break
+            sub = _SubStream(combined, cursor, end - cursor, artifacts.budget)
+            max_sub_height = max(
+                max_sub_height,
+                1
+                + extract_archive_stream(
+                    sub,
+                    sub.total_size,
+                    artifacts,
+                    depth + 1,
+                    kind="tar",
+                    original_name=output_name,
+                ),
+            )
+            cursor = end
+        else:
+            sub_kind = None
+            for candidate_kind in ("xz", "gzip", "bz2"):
+                if validate_stream_magic(head, 0, candidate_kind):
+                    sub_kind = candidate_kind
+                    break
+            if sub_kind is None:
+                # A prefixed ZIP can span several otherwise unrecognized
+                # members. Keep its prefix until we find the end record.
+                end = combined.member_end(cursor)
+                part = _SubStream(combined, opaque_start, end - opaque_start, artifacts.budget)
+                if detect_archive_kind_stream(part) == "zip":
+                    artifacts.budget.count_fragment_candidate()
+                    height = extract_archive_stream(
+                        part, part.total_size, artifacts, depth + 1, kind="zip"
+                    )
+                    max_sub_height = max(max_sub_height, 1 + height)
+                    opaque_start = end
+                cursor = end
+                continue
+            artifacts.budget.count_fragment_candidate()
+            sub = _SubStream(
+                combined, cursor, combined.total_size - cursor, artifacts.budget
+            )
+            sub_height, consumed = extract_compressed_stream(
+                sub,
+                sub_kind,
+                artifacts,
+                output_name=_decompressed_name(output_name or "archive", sub_kind),
+                tool=sub_kind,
+                depth=depth + 1,
+            )
+            if consumed <= 0:
+                break
+            max_sub_height = max(max_sub_height, 1 + sub_height)
+            cursor += consumed
+        opaque_start = cursor
 
-    max_height = 1
-    if len(member_paths) == 1:
-        max_height = max(max_height, _flush_fragments(member_paths))
-    elif len(member_paths) > 1:
-        pending_fragments: list[Path] = []
-        after_tar = False
-        for member_path in member_paths:
-            complete_kind = _is_complete_archive(member_path, artifacts.budget)
-            if complete_kind is not None:
-                max_height = max(max_height, _flush_fragments(pending_fragments, after_tar=after_tar))
-                pending_fragments.clear()
-                artifacts.budget.count_fragment_candidate()
-                after_tar = complete_kind == "tar"
-                max_height = max(
-                    max_height,
-                    1 + extract_archive(
-                        member_path,
-                        artifacts,
-                        depth + 1,
-                        kind=complete_kind,
-                        original_name=output_name,
-                    ),
-                )
-            else:
-                pending_fragments.append(member_path)
-        max_height = max(max_height, _flush_fragments(pending_fragments, after_tar=after_tar))
-    return max_height, pos - start_pos
+    # A recognized header without an exact boundary still needs the
+    # standard decoder's validation (including truncation and CRC checks).
+    if cursor < combined.total_size:
+        tail = _SubStream(combined, cursor, combined.total_size - cursor, artifacts.budget)
+        tail_kind = detect_archive_kind_stream(tail)
+        if tail_kind is not None:
+            height = extract_archive_stream(
+                tail, tail.total_size, artifacts, depth + 1, kind=tail_kind,
+                original_name=output_name,
+            )
+            max_sub_height = max(max_sub_height, 1 + height)
+    return max_sub_height
 
 
 def extract_compressed(
