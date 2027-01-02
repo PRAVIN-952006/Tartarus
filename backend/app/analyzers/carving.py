@@ -935,68 +935,70 @@ def extract_compressed_stream(
         if not peek or not validate_stream_magic(peek, 0, kind):
             break
 
-    max_height = 1
-    if len(member_paths) == 1:
-        nested_kind = detect_archive_kind(member_paths[0])
-        if nested_kind is not None:
-            max_height = max(
-                max_height,
-                1 + extract_archive(
-                    member_paths[0],
+    def _flush_fragments(fragments: list[Path]) -> int:
+        if not fragments:
+            return 1
+        if len(fragments) == 1:
+            nested_kind = detect_archive_kind(fragments[0])
+            if nested_kind is not None:
+                return 1 + extract_archive(
+                    fragments[0],
                     artifacts,
                     depth + 1,
                     kind=nested_kind,
                     original_name=output_name,
-                ),
-            )
+                )
+            return 1
+        with _ConcatStream(fragments, artifacts.budget) as combined:
+            combined_kind = detect_archive_kind_stream(combined)
+            if combined_kind is not None:
+                return 1 + extract_archive_stream(
+                    combined,
+                    combined.total_size,
+                    artifacts,
+                    depth + 1,
+                    kind=combined_kind,
+                    original_name=output_name,
+                )
+        frag_height = 1
+        for frag_path in fragments:
+            nested_kind = detect_archive_kind(frag_path)
+            if nested_kind is not None:
+                frag_height = max(
+                    frag_height,
+                    1 + extract_archive(
+                        frag_path,
+                        artifacts,
+                        depth + 1,
+                        kind=nested_kind,
+                        original_name=output_name,
+                    ),
+                )
+        return frag_height
+
+    max_height = 1
+    if len(member_paths) == 1:
+        max_height = max(max_height, _flush_fragments(member_paths))
     elif len(member_paths) > 1:
-        complete_kinds = [
-            _is_complete_archive(member_path, artifacts.budget)
-            for member_path in member_paths
-        ]
-        if any(member_kind is not None for member_kind in complete_kinds):
-            for member_path, complete_kind in zip(member_paths, complete_kinds, strict=True):
-                nested_kind = complete_kind or detect_archive_kind(member_path)
-                if nested_kind is not None:
-                    max_height = max(
-                        max_height,
-                        1 + extract_archive(
-                            member_path,
-                            artifacts,
-                            depth + 1,
-                            kind=nested_kind,
-                            original_name=output_name,
-                        ),
-                    )
-        else:
-            with _ConcatStream(member_paths, artifacts.budget) as combined:
-                combined_kind = detect_archive_kind_stream(combined)
-                if combined_kind is not None:
-                    max_height = max(
-                        max_height,
-                        1 + extract_archive_stream(
-                            combined,
-                            combined.total_size,
-                            artifacts,
-                            depth + 1,
-                            kind=combined_kind,
-                            original_name=output_name,
-                        ),
-                    )
-                else:
-                    for member_path in member_paths:
-                        nested_kind = detect_archive_kind(member_path)
-                        if nested_kind is not None:
-                            max_height = max(
-                                max_height,
-                                1 + extract_archive(
-                                    member_path,
-                                    artifacts,
-                                    depth + 1,
-                                    kind=nested_kind,
-                                    original_name=output_name,
-                                ),
-                            )
+        pending_fragments: list[Path] = []
+        for member_path in member_paths:
+            complete_kind = _is_complete_archive(member_path, artifacts.budget)
+            if complete_kind is not None:
+                max_height = max(max_height, _flush_fragments(pending_fragments))
+                pending_fragments.clear()
+                max_height = max(
+                    max_height,
+                    1 + extract_archive(
+                        member_path,
+                        artifacts,
+                        depth + 1,
+                        kind=complete_kind,
+                        original_name=output_name,
+                    ),
+                )
+            else:
+                pending_fragments.append(member_path)
+        max_height = max(max_height, _flush_fragments(pending_fragments))
     return max_height, pos - start_pos
 
 

@@ -1311,5 +1311,47 @@ class ArchiveAndStreamCarvingTests(unittest.TestCase):
                 self.assertEqual(len(files), 3)
 
 
+    def test_mixed_split_fragments_and_complete_archives_both_orderings(self):
+        prefix = make_png()
+        compressors = [
+            ("gzip", lambda b: gzip.compress(b), "gzip compressed data"),
+            ("bz2", lambda b: bz2.compress(b), "bzip2 compressed data"),
+            ("xz", lambda b: lzma.compress(b, format=lzma.FORMAT_XZ), "xz compressed data"),
+        ]
+
+        tar_split_secret = b"FLAG{mixed-split-tar-600}"
+        tar_complete_secret = b"FLAG{mixed-complete-tar}"
+        split_tar = make_tar([("split_member.txt", tar_split_secret)])
+        complete_tar = make_tar([("complete_member.txt", tar_complete_secret)])
+        tar_p1, tar_p2 = split_tar[:600], split_tar[600:]
+
+        zip_split_secret = b"FLAG{mixed-split-zip-45}"
+        zip_complete_secret = b"FLAG{mixed-complete-zip}"
+        split_zip = make_zip([("split_zip.txt", zip_split_secret)])
+        complete_zip = make_zip([("complete_zip.txt", zip_complete_secret)])
+        zip_p1, zip_p2 = split_zip[:45], split_zip[45:]
+
+        cases = [
+            ("tar", "split_then_complete", [tar_p1, tar_p2, complete_tar], tar_split_secret, tar_complete_secret),
+            ("tar", "complete_then_split", [complete_tar, tar_p1, tar_p2], tar_split_secret, tar_complete_secret),
+            ("zip", "split_then_complete", [zip_p1, zip_p2, complete_zip], zip_split_secret, zip_complete_secret),
+            ("zip", "complete_then_split", [complete_zip, zip_p1, zip_p2], zip_split_secret, zip_complete_secret),
+        ]
+
+        for kind, compress, desc in compressors:
+            for archive_type, order, parts, secret_a, secret_b in cases:
+                with self.subTest(archive=archive_type, order=order, kind=kind):
+                    self.results = self.root / f"mixed-{archive_type}-{order}-{kind}"
+                    payload = b"".join(compress(part) for part in parts)
+                    result = self.run_mocked(
+                        prefix + payload, MockCommands(extra_signatures=[(len(prefix), desc)])
+                    )
+                    self.assertEqual(result.status, "found", result.summary)
+                    files = self.recovered_bytes(result)
+                    self.assertEqual(files.count(secret_a), 1)
+                    self.assertEqual(files.count(secret_b), 1)
+                    self.assertEqual(len(files), 5)
+
+
 if __name__ == "__main__":
     unittest.main()
