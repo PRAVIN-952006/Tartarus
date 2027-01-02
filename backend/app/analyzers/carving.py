@@ -1113,8 +1113,8 @@ def extract_compressed_stream(
             break
         pos = member_end
         raw_stream.seek(pos)
-        peek = raw_stream.read(12)
-        if not peek or not validate_stream_magic(peek, 0, kind):
+        peek = raw_stream.read(512 if kind == "gzip" else 12)
+        if not _stream_candidate(peek, 0, kind):
             break
 
     # Compression boundaries can coincide with a nested file. Resolve the
@@ -1139,8 +1139,12 @@ def _zip_candidate(data: bytes, offset: int) -> bool:
     return False
 
 
-def _plausible_embedded_gzip(data: bytes, offset: int) -> bool:
-    """Reject noise in a gap without decoding a whole stream or its trailer."""
+def _stream_candidate(data: bytes, offset: int, kind: str) -> bool:
+    """Apply the same bounded check at boundaries and inside unstructured data."""
+    if not validate_stream_magic(data, offset, kind):
+        return False
+    if kind != "gzip":
+        return True
     try:
         if not data[offset + 3] & 0x1E:
             # No optional fields. Probe raw DEFLATE so checksum failures
@@ -1158,9 +1162,8 @@ def _plausible_embedded_gzip(data: bytes, offset: int) -> bool:
     return True
 
 
-def _next_archive_start(stream: _ConcatStream, pos: int, budget: Budget) -> int:
+def _next_archive_start(stream: _ConcatStream, pos: int, budget: Budget, probes: int = 0) -> int:
     """Search the logical bytes, independent of the compressor's split points."""
-    probes = 0
     while pos < stream.total_size:
         budget.check_deadline()
         stream.seek(pos)
@@ -1168,33 +1171,33 @@ def _next_archive_start(stream: _ConcatStream, pos: int, budget: Budget) -> int:
         data = stream.read(_CHUNK + 511)
         stop = min(len(data), _CHUNK)
         best = stop
+        # Bound the search by the first valid TAR header before spending
+        # probe budget on bytes that belong to its contents.
+        magic = data.find(b"ustar", 257)
+        while magic >= 0 and magic - 257 < best:
+            if is_valid_tar_header(data, magic - 257):
+                best = magic - 257
+                break
+            magic = data.find(b"ustar", magic + 1)
         for marker, kind in (
-            (_ZIP_START, "zip"), (_ZIP_END, "zip"), (_GZIP_MAGIC, "gzip"),
-            (_XZ_MAGIC, "xz"), (_BZ2_MAGIC, "bz2"),
+            (_ZIP_START, "zip"), (_ZIP_END, "zip"), (_XZ_MAGIC, "xz"),
+            (_BZ2_MAGIC, "bz2"), (_GZIP_MAGIC, "gzip"),
         ):
             offset = data.find(marker)
             while 0 <= offset < best:
-                valid = (
-                    _zip_candidate(data, offset) if kind == "zip"
-                    else validate_stream_magic(data, offset, kind)
-                )
-                if valid and kind == "gzip":
+                if kind == "gzip" and validate_stream_magic(data, offset, kind):
                     budget.check_deadline()
                     probes += 1
                     if probes > _MAX_CANDIDATES:
                         raise UnsafeCarving("Too many possible gzip headers")
-                    valid = _plausible_embedded_gzip(data, offset)
+                valid = (
+                    _zip_candidate(data, offset) if kind == "zip"
+                    else _stream_candidate(data, offset, kind)
+                )
                 if valid:
                     best = offset
                     break
                 offset = data.find(marker, offset + 1)
-        # TAR magic lies 257 bytes into its header. Prefer the enclosing
-        # header over any signatures in its filename or payload.
-        magic = data.find(b"ustar", 257)
-        while magic >= 0 and magic - 257 < best:
-            if is_valid_tar_header(data, magic - 257):
-                return pos + magic - 257
-            magic = data.find(b"ustar", magic + 1)
         if best < stop:
             return pos + best
         if not stop:
@@ -1276,11 +1279,14 @@ def _scan_members(
         else:
             sub_kind = None
             for candidate_kind in ("xz", "gzip", "bz2"):
-                if validate_stream_magic(head, 0, candidate_kind):
+                if _stream_candidate(head, 0, candidate_kind):
                     sub_kind = candidate_kind
                     break
             if sub_kind is None:
-                cursor = _next_archive_start(combined, cursor + 1, artifacts.budget)
+                cursor = _next_archive_start(
+                    combined, cursor + 1, artifacts.budget,
+                    probes=int(validate_stream_magic(head, 0, "gzip")),
+                )
                 continue
             artifacts.budget.count_fragment_candidate()
             sub = _SubStream(

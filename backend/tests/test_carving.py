@@ -1629,6 +1629,44 @@ class ArchiveAndStreamCarvingTests(unittest.TestCase):
                         self.assertEqual(files.count(b"first"), 1)
                         self.assertEqual(files.count(b"second"), 1)
 
+    def test_gzip_noise_at_boundaries_and_inside_enclosing_tar(self):
+        prefix = make_png()
+        noise = b"\x1f\x8b\x08" + bytes(7) + b"\x07invalid deflate"
+        first = make_zip([("first.txt", b"first")])
+        last = make_tar([("last.txt", b"last")])
+        noisy_tar = make_tar([
+            ("binary.dat", b"metadata" + noise * 101),
+            ("first.txt", b"first"),
+            ("last.txt", b"last"),
+        ])
+        cases = {
+            "start": [noise, first, last],
+            "gap": [b"x" + noise + first + last],
+            "after-zip": [first, noise, last],
+            "after-gzip": [gzip.compress(b"first"), noise, last],
+            "prefixed-tar": [b"notes:" + noisy_tar],
+            "split-tar": [b"x" * 65535 + noisy_tar[:257], noisy_tar[257:]],
+        }
+        for kind, compress in (("gzip", gzip.compress), ("bzip2", bz2.compress), ("xz", lzma.compress)):
+            for label, parts in cases.items():
+                with self.subTest(kind=kind, case=label):
+                    self.results = self.root / f"{kind}-{label}"
+                    commands = MockCommands(extra_signatures=[(len(prefix), f"{kind} compressed data")])
+                    result = self.run_mocked(prefix + b"".join(map(compress, parts)), commands)
+                    self.assertEqual(result.status, "found", result.summary)
+                    files = self.recovered_bytes(result)
+                    for value in (b"first", b"last"):
+                        self.assertEqual(files.count(value), 1)
+
+    def test_gzip_probe_limit_still_applies_to_unstructured_input(self):
+        prefix = make_png()
+        noise = b"\x1f\x8b\x08" + bytes(7) + b"\x07invalid deflate"
+        commands = MockCommands(extra_signatures=[(len(prefix), "gzip compressed data")])
+        result = self.run_mocked(prefix + gzip.compress(b"notes:" + noise * 101), commands)
+        self.assertEqual(result.status, "error")
+        self.assertIn("Too many possible gzip headers", result.summary)
+        self.assert_no_artifacts()
+
     def test_embedded_gzip_probe_preserves_valid_streams_and_crc_errors(self):
         prefix = make_png()
         valid = gzip.compress(b"recovered")
