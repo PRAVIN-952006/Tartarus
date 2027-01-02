@@ -281,13 +281,21 @@ function uploadWithMock({ file, format, passphrase, deepAnalysis, onProgress }) 
   };
 }
 
+export function buildUploadForm(file, passphrase, deepAnalysis) {
+  const formData = new FormData();
+  // A File can carry its name in both multipart headers, including a MIME
+  // name parameter. Send only the bytes. The API detects the format from them.
+  const bytes = file.slice(0, file.size, 'application/octet-stream');
+  formData.append('file', bytes, 'upload.bin');
+  if (passphrase) formData.append('password', passphrase);
+  formData.append('deep', String(Boolean(deepAnalysis)));
+  return formData;
+}
+
 export function startUpload({ file, format, passphrase, deepAnalysis, onProgress }) {
   const endpoint = import.meta.env?.VITE_UPLOAD_API_URL;
   if (endpoint) {
-    const formData = new FormData();
-    formData.append('file', file);
-    if (passphrase) formData.append('password', passphrase);
-    formData.append('deep', String(Boolean(deepAnalysis)));
+    const formData = buildUploadForm(file, passphrase, deepAnalysis);
     return uploadWithXhr(endpoint, formData, onProgress);
   }
 
