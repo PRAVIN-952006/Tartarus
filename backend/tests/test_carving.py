@@ -1352,6 +1352,172 @@ class ArchiveAndStreamCarvingTests(unittest.TestCase):
                     self.assertEqual(files.count(secret_b), 1)
                     self.assertEqual(len(files), 5)
 
+    def test_consecutive_split_tars_and_zips_recovered_once(self):
+        prefix = make_png()
+        compressors = [
+            ("gzip", lambda b: gzip.compress(b), "gzip compressed data"),
+            ("bz2", lambda b: bz2.compress(b), "bzip2 compressed data"),
+            ("xz", lambda b: lzma.compress(b, format=lzma.FORMAT_XZ), "xz compressed data"),
+        ]
+
+        tar_s1 = b"FLAG{consecutive-split-tar-one}" + b"1" * 300
+        tar_s2 = b"FLAG{consecutive-split-tar-two}" + b"2" * 300
+        tar1 = make_tar([("alpha/first_tar.txt", tar_s1)])
+        tar2 = make_tar([("beta/second_tar.txt", tar_s2)])
+        tar1_p1, tar1_p2 = tar1[:600], tar1[600:]
+        tar2_p1, tar2_p2 = tar2[:600], tar2[600:]
+
+        zip_s1 = b"FLAG{consecutive-split-zip-one}" + b"3" * 200
+        zip_s2 = b"FLAG{consecutive-split-zip-two}" + b"4" * 200
+        zip1 = make_zip([("alpha/first_zip.txt", zip_s1)])
+        zip2 = make_zip([("beta/second_zip.txt", zip_s2)])
+        zip1_p1, zip1_p2 = zip1[: len(zip1) // 2], zip1[len(zip1) // 2 :]
+        zip2_p1, zip2_p2 = zip2[: len(zip2) // 2], zip2[len(zip2) // 2 :]
+
+        for kind, compress, desc in compressors:
+            with self.subTest(archive="two_split_tars", kind=kind):
+                self.results = self.root / f"consec-split-tars-{kind}"
+                payload = b"".join(compress(p) for p in (tar1_p1, tar1_p2, tar2_p1, tar2_p2))
+                result = self.run_mocked(
+                    prefix + payload, MockCommands(extra_signatures=[(len(prefix), desc)])
+                )
+                self.assertEqual(result.status, "found", result.summary)
+                files = self.recovered_bytes(result)
+                self.assertEqual(files.count(tar_s1), 1)
+                self.assertEqual(files.count(tar_s2), 1)
+                names = {item["name"] for item in result.meta["files"]}
+                self.assertIn("alpha/first_tar.txt", names)
+                self.assertIn("beta/second_tar.txt", names)
+
+            with self.subTest(archive="two_split_zips", kind=kind):
+                self.results = self.root / f"consec-split-zips-{kind}"
+                payload = b"".join(compress(p) for p in (zip1_p1, zip1_p2, zip2_p1, zip2_p2))
+                result = self.run_mocked(
+                    prefix + payload, MockCommands(extra_signatures=[(len(prefix), desc)])
+                )
+                self.assertEqual(result.status, "found", result.summary)
+                files = self.recovered_bytes(result)
+                self.assertEqual(files.count(zip_s1), 1)
+                self.assertEqual(files.count(zip_s2), 1)
+                names = {item["name"] for item in result.meta["files"]}
+                self.assertIn("alpha/first_zip.txt", names)
+                self.assertIn("beta/second_zip.txt", names)
+
+    def test_consecutive_split_mixed_formats_and_shared_boundary_fragments(self):
+        prefix = make_png()
+        compressors = [
+            ("gzip", lambda b: gzip.compress(b), "gzip compressed data"),
+            ("bz2", lambda b: bz2.compress(b), "bzip2 compressed data"),
+            ("xz", lambda b: lzma.compress(b, format=lzma.FORMAT_XZ), "xz compressed data"),
+        ]
+
+        tar_secret = b"FLAG{mixed-consec-tar}" + b"T" * 150
+        zip_secret = b"FLAG{mixed-consec-zip}" + b"Z" * 150
+        tar_data = make_tar([("mixed/from_tar.txt", tar_secret)])
+        zip_data = make_zip([("mixed/from_zip.txt", zip_secret)])
+        tar_p1, tar_p2 = tar_data[:600], tar_data[600:]
+        zip_p1, zip_p2 = zip_data[: len(zip_data) // 2], zip_data[len(zip_data) // 2 :]
+
+        cases = [
+            ("tar_then_zip", [tar_p1, tar_p2, zip_p1, zip_p2]),
+            ("zip_then_tar", [zip_p1, zip_p2, tar_p1, tar_p2]),
+            ("shared_mid_tar_zip", [tar_p1, tar_p2 + zip_p1, zip_p2]),
+            ("shared_mid_zip_tar", [zip_p1, zip_p2 + tar_p1, tar_p2]),
+            ("single_member_concat", [tar_data + zip_data]),
+        ]
+        for kind, compress, desc in compressors:
+            for label, parts in cases:
+                with self.subTest(case=label, kind=kind):
+                    self.results = self.root / f"consec-{label}-{kind}"
+                    payload = b"".join(compress(p) for p in parts)
+                    result = self.run_mocked(
+                        prefix + payload, MockCommands(extra_signatures=[(len(prefix), desc)])
+                    )
+                    self.assertEqual(result.status, "found", result.summary)
+                    files = self.recovered_bytes(result)
+                    self.assertEqual(files.count(tar_secret), 1)
+                    self.assertEqual(files.count(zip_secret), 1)
+
+    def test_consecutive_split_archives_preserve_peak_budget_and_fail_closed(self):
+        from app.analyzers import carving as carving_mod
+
+        def dir_bytes(root: Path) -> int:
+            return sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
+
+        # Peak staging disk budget: zero extra temp writes when reconstructing two split ZIPs.
+        s1 = b"FLAG{peak-zip-1}" + b"A" * 500
+        s2 = b"FLAG{peak-zip-2}" + b"B" * 500
+        z1 = make_zip([("one.txt", s1)])
+        z2 = make_zip([("two.txt", s2)])
+        z1_p1, z1_p2 = z1[: len(z1) // 2], z1[len(z1) // 2 :]
+        z2_p1, z2_p2 = z2[: len(z2) // 2], z2[len(z2) // 2 :]
+        multi = b"".join(gzip.compress(p) for p in (z1_p1, z1_p2, z2_p1, z2_p2))
+
+        work = self.root / "peak-consec-split-zips"
+        stage = work / "stage"
+        stage.mkdir(parents=True)
+        exact_limit = len(z1) + len(z2) + len(s1) + len(s2)
+        budget = Budget(byte_limit=exact_limit, file_limit=100, deadline=time.monotonic() + 30)
+        artifacts = Artifacts(stage, budget)
+        peak = [0]
+        orig_extract_stream = carving_mod.extract_archive_stream
+
+        def spy_extract_stream(raw_stream, total_size, arts, depth=1, **kwargs):
+            peak[0] = max(peak[0], dir_bytes(work))
+            res = orig_extract_stream(raw_stream, total_size, arts, depth, **kwargs)
+            peak[0] = max(peak[0], dir_bytes(work))
+            return res
+
+        with patch.object(carving_mod, "extract_archive_stream", side_effect=spy_extract_stream):
+            carving_mod.extract_compressed_stream(
+                io.BytesIO(multi),
+                "gzip",
+                artifacts,
+                output_name="bundle.zip",
+                tool="gzip",
+            )
+        peak[0] = max(peak[0], dir_bytes(work))
+        self.assertLessEqual(peak[0], budget.byte_limit)
+        self.assertEqual(peak[0], artifacts.budget.consumed)
+        staged = [p.read_bytes() for p in stage.iterdir() if p.is_file()]
+        self.assertEqual(staged.count(s1), 1)
+        self.assertEqual(staged.count(s2), 1)
+
+        # Fail closed when the second consecutive split archive contains path traversal.
+        prefix = make_png()
+        good_tar = make_tar([("good.txt", b"safe-payload")])
+        evil_tar = make_tar([("../escape.txt", b"evil-payload")])
+        evil_tar_payload = b"".join(
+            gzip.compress(p)
+            for p in (good_tar[:600], good_tar[600:], evil_tar[:600], evil_tar[600:])
+        )
+        self.results = self.root / "fail-closed-second-split-tar"
+        res_tar = self.run_mocked(
+            prefix + evil_tar_payload,
+            MockCommands(extra_signatures=[(len(prefix), "gzip compressed data")]),
+        )
+        self.assertEqual(res_tar.status, "error", res_tar.summary)
+        self.assert_no_artifacts()
+
+        good_zip = make_zip([("good.txt", b"safe-zip")])
+        evil_zip = make_zip([("../escape.txt", b"evil-zip")])
+        evil_zip_payload = b"".join(
+            gzip.compress(p)
+            for p in (
+                good_zip[: len(good_zip) // 2],
+                good_zip[len(good_zip) // 2 :],
+                evil_zip[: len(evil_zip) // 2],
+                evil_zip[len(evil_zip) // 2 :],
+            )
+        )
+        self.results = self.root / "fail-closed-second-split-zip"
+        res_zip = self.run_mocked(
+            prefix + evil_zip_payload,
+            MockCommands(extra_signatures=[(len(prefix), "gzip compressed data")]),
+        )
+        self.assertEqual(res_zip.status, "error", res_zip.summary)
+        self.assert_no_artifacts()
+
 
 if __name__ == "__main__":
     unittest.main()

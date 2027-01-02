@@ -800,58 +800,244 @@ class _ConcatStream(io.IOBase):
         super().close()
 
 
+class _SubStream(io.IOBase):
+    """Seekable read-only bounded slice view over a seekable stream (zero disk writes)."""
+
+    def __init__(self, raw_stream, start: int, length: int, budget: Budget) -> None:
+        self._raw = raw_stream
+        self._start = start
+        self._length = max(0, length)
+        self._budget = budget
+        self._pos = 0
+
+    @property
+    def total_size(self) -> int:
+        return self._length
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def writable(self) -> bool:
+        return False
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_SET:
+            target = offset
+        elif whence == io.SEEK_CUR:
+            target = self._pos + offset
+        elif whence == io.SEEK_END:
+            target = self._length + offset
+        else:
+            raise ValueError(f"Unsupported whence: {whence}")
+        if target < 0:
+            raise OSError("Negative seek position")
+        self._pos = target
+        return self._pos
+
+    def read(self, size: int = -1) -> bytes:
+        self._budget.check_deadline()
+        if self._pos >= self._length or size == 0:
+            return b""
+        remaining = (
+            self._length - self._pos
+            if size is None or size < 0
+            else min(size, self._length - self._pos)
+        )
+        self._raw.seek(self._start + self._pos)
+        data = self._raw.read(remaining)
+        self._pos += len(data)
+        return data
+
+    def read1(self, size: int = -1) -> bytes:
+        return self.read(size)
+
+    def close(self) -> None:
+        super().close()
+
+
+def _find_zip_end_at(raw_stream, total_size: int, start: int, budget: Budget) -> int | None:
+    """Return the exact end offset of a complete ZIP archive beginning at start."""
+    if start < 0 or total_size - start < 22:
+        return None
+    scan_pos = start
+    carry = b""
+    attempts = 0
+    while scan_pos < total_size:
+        budget.check_deadline()
+        raw_stream.seek(scan_pos)
+        chunk = raw_stream.read(min(_CHUNK, total_size - scan_pos))
+        if not chunk:
+            break
+        window = carry + chunk
+        base_offset = scan_pos - len(carry)
+        scan_pos += len(chunk)
+        cursor = 0
+        while (idx := window.find(_ZIP_END, cursor)) != -1:
+            cursor = idx + len(_ZIP_END)
+            attempts += 1
+            if attempts > _MAX_CANDIDATES:
+                raise UnsafeCarving("Too many possible ZIP end records")
+            eocd_pos = base_offset + idx
+            if eocd_pos + 22 > total_size:
+                continue
+            raw_stream.seek(eocd_pos)
+            eocd = raw_stream.read(22)
+            if len(eocd) != 22:
+                continue
+            (
+                disk,
+                central_disk,
+                disk_entries,
+                entries,
+                cd_size,
+                cd_offset,
+                comment_len,
+            ) = struct.unpack_from("<4H2IH", eocd, 4)
+            finish = eocd_pos + 22 + comment_len
+            central = eocd_pos - cd_size
+            base = central - cd_offset
+            if (
+                disk
+                or central_disk
+                or disk_entries != entries
+                or cd_offset == 0xFFFFFFFF
+                or finish > total_size
+                or base != start
+                or entries == 0
+                or central < start
+                or central + 46 > eocd_pos
+            ):
+                continue
+            raw_stream.seek(central)
+            if raw_stream.read(4) != _ZIP_CENTRAL:
+                continue
+            if entries > _MAX_FILES or cd_size > _MAX_CENTRAL_DIRECTORY:
+                raise UnsafeCarving("ZIP central directory exceeds metadata limits")
+            raw_stream.seek(central)
+            cd_data = raw_stream.read(cd_size)
+            if len(cd_data) != cd_size:
+                continue
+            cd_pos = 0
+            seen_offsets: set[int] = set()
+            valid = True
+            for _ in range(entries):
+                budget.check_deadline()
+                if cd_pos + 46 > cd_size or cd_data[cd_pos : cd_pos + 4] != _ZIP_CENTRAL:
+                    valid = False
+                    break
+                name_len, extra_len, cmt_len, entry_disk = struct.unpack_from(
+                    "<4H", cd_data, cd_pos + 28
+                )
+                compressed = struct.unpack_from("<I", cd_data, cd_pos + 20)[0]
+                relative = struct.unpack_from("<I", cd_data, cd_pos + 42)[0]
+                next_cd_pos = cd_pos + 46 + name_len + extra_len + cmt_len
+                local = base + relative
+                if (
+                    entry_disk
+                    or next_cd_pos > cd_size
+                    or local in seen_offsets
+                    or local < base
+                    or local + 30 > central
+                ):
+                    valid = False
+                    break
+                raw_stream.seek(local)
+                local_hdr = raw_stream.read(30 + name_len)
+                if len(local_hdr) != 30 + name_len or local_hdr[:4] != _ZIP_START:
+                    valid = False
+                    break
+                local_name_len, local_extra_len = struct.unpack_from("<2H", local_hdr, 26)
+                payload = local + 30 + local_name_len + local_extra_len
+                if (
+                    payload + compressed > central
+                    or local_name_len != name_len
+                    or local_hdr[30 : 30 + local_name_len]
+                    != cd_data[cd_pos + 46 : cd_pos + 46 + name_len]
+                ):
+                    valid = False
+                    break
+                seen_offsets.add(local)
+                cd_pos = next_cd_pos
+            if valid and cd_pos == cd_size:
+                return finish
+        carry = window[-3:] if len(window) >= 3 else window
+    return None
+
+
+def _find_tar_end_at(raw_stream, total_size: int, start: int, budget: Budget) -> int | None:
+    """Return the exact end offset of a complete TAR archive beginning at start."""
+    if start < 0 or total_size - start < 1024:
+        return None
+    sub = _SubStream(raw_stream, start, total_size - start, budget)
+    member_count = 0
+    try:
+        with tarfile.open(fileobj=sub, mode="r:") as archive:
+            while (member := archive.next()) is not None:
+                budget.check_deadline()
+                member_count += 1
+                if member_count > _MAX_FILES:
+                    raise UnsafeCarving("Archive file count limit exceeded")
+                archive.members.clear()
+                if member.size < 0:
+                    return None
+                padded_end = member.offset_data + ((member.size + 511) // 512) * 512
+                if start + padded_end > total_size:
+                    return None
+            eof_offset = start + int(archive.offset)
+    except (tarfile.TarError, OSError, EOFError):
+        return None
+    if member_count == 0 or eof_offset + 512 > total_size:
+        return None
+    raw_stream.seek(eof_offset)
+    if raw_stream.read(512) != b"\x00" * 512:
+        return None
+    end = eof_offset + 512
+    while end + 512 <= total_size:
+        budget.check_deadline()
+        raw_stream.seek(end)
+        if raw_stream.read(512) != b"\x00" * 512:
+            break
+        end += 512
+    return end
+
+
 def _is_complete_archive(path: Path, budget: Budget) -> str | None:
-    """Return 'zip' or 'tar' only when path is a complete standalone archive."""
+    """Return 'zip' or 'tar' only when path is a single complete standalone archive."""
     budget.check_deadline()
     file_size = path.stat().st_size
     if file_size == 0:
         return None
     with path.open("rb") as stream:
         head = stream.read(512)
-        if head.startswith((_ZIP_START, _ZIP_END)):
-            stream.seek(0)
-            if zipfile.is_zipfile(stream):
-                try:
-                    check_zip_directory_stream(stream, file_size, budget)
-                    stream.seek(0)
-                    with zipfile.ZipFile(stream) as archive:
-                        for info in archive.infolist():
-                            budget.check_deadline()
-                            if info.header_offset < 0 or info.header_offset + 4 > file_size:
-                                return None
-                            stream.seek(info.header_offset)
-                            if stream.read(4) != _ZIP_START:
-                                return None
-                    return "zip"
-                except (zipfile.BadZipFile, OSError, EOFError, struct.error):
-                    return None
+        if head.startswith(_ZIP_START):
+            if _find_zip_end_at(stream, file_size, 0, budget) == file_size:
+                return "zip"
+            return None
+        if head.startswith(_ZIP_END) and file_size >= 22:
+            disk, central_disk, disk_entries, entries, cd_size, _, comment_len = (
+                struct.unpack_from("<4H2IH", head, 4)
+            )
+            if (
+                not disk
+                and not central_disk
+                and disk_entries == entries == 0
+                and cd_size == 0
+                and 22 + comment_len == file_size
+            ):
+                return "zip"
+            return None
         if is_valid_tar_header(head, 0):
             if file_size < 1024 or file_size % 512 != 0:
                 return None
-            stream.seek(0)
-            try:
-                member_count = 0
-                with tarfile.open(fileobj=stream, mode="r:") as archive:
-                    while (member := archive.next()) is not None:
-                        budget.check_deadline()
-                        member_count += 1
-                        if member_count > _MAX_FILES:
-                            raise UnsafeCarving("Archive file count limit exceeded")
-                        archive.members.clear()
-                        if member.size < 0:
-                            return None
-                        padded_end = member.offset_data + ((member.size + 511) // 512) * 512
-                        if padded_end > file_size:
-                            return None
-                    eof_offset = int(archive.offset)
-                if member_count == 0 or eof_offset + 512 > file_size:
-                    return None
-                stream.seek(eof_offset)
-                if stream.read(512) != b"\x00" * 512:
-                    return None
+            if _find_tar_end_at(stream, file_size, 0, budget) == file_size:
                 return "tar"
-            except (tarfile.TarError, OSError, EOFError):
-                return None
+            return None
     return None
 
 
@@ -938,18 +1124,104 @@ def extract_compressed_stream(
     def _flush_fragments(fragments: list[Path]) -> int:
         if not fragments:
             return 1
-        if len(fragments) == 1:
-            nested_kind = detect_archive_kind(fragments[0])
-            if nested_kind is not None:
-                return 1 + extract_archive(
-                    fragments[0],
-                    artifacts,
-                    depth + 1,
-                    kind=nested_kind,
-                    original_name=output_name,
-                )
-            return 1
         with _ConcatStream(fragments, artifacts.budget) as combined:
+            cursor = 0
+            max_sub_height = 1
+            extracted_any = False
+            while cursor < combined.total_size:
+                artifacts.budget.check_deadline()
+                combined.seek(cursor)
+                head = combined.read(512)
+                if not head:
+                    break
+                if head.startswith(_ZIP_START):
+                    end = _find_zip_end_at(
+                        combined, combined.total_size, cursor, artifacts.budget
+                    )
+                    if end is None or end <= cursor:
+                        break
+                    sub = _SubStream(combined, cursor, end - cursor, artifacts.budget)
+                    max_sub_height = max(
+                        max_sub_height,
+                        1
+                        + extract_archive_stream(
+                            sub,
+                            sub.total_size,
+                            artifacts,
+                            depth + 1,
+                            kind="zip",
+                            original_name=output_name,
+                        ),
+                    )
+                    cursor = end
+                    extracted_any = True
+                elif is_valid_tar_header(head, 0):
+                    end = _find_tar_end_at(
+                        combined, combined.total_size, cursor, artifacts.budget
+                    )
+                    if end is None or end <= cursor:
+                        break
+                    sub = _SubStream(combined, cursor, end - cursor, artifacts.budget)
+                    max_sub_height = max(
+                        max_sub_height,
+                        1
+                        + extract_archive_stream(
+                            sub,
+                            sub.total_size,
+                            artifacts,
+                            depth + 1,
+                            kind="tar",
+                            original_name=output_name,
+                        ),
+                    )
+                    cursor = end
+                    extracted_any = True
+                else:
+                    sub_kind = None
+                    for candidate_kind in ("xz", "gzip", "bz2"):
+                        if validate_stream_magic(head, 0, candidate_kind):
+                            sub_kind = candidate_kind
+                            break
+                    if sub_kind is None:
+                        break
+                    sub = _SubStream(
+                        combined, cursor, combined.total_size - cursor, artifacts.budget
+                    )
+                    sub_height, consumed = extract_compressed_stream(
+                        sub,
+                        sub_kind,
+                        artifacts,
+                        output_name=_decompressed_name(output_name or "archive", sub_kind),
+                        tool=sub_kind,
+                        depth=depth + 1,
+                    )
+                    if consumed <= 0:
+                        break
+                    max_sub_height = max(max_sub_height, 1 + sub_height)
+                    cursor += consumed
+                    extracted_any = True
+
+            if extracted_any:
+                if cursor < combined.total_size:
+                    tail = _SubStream(
+                        combined, cursor, combined.total_size - cursor, artifacts.budget
+                    )
+                    tail_kind = detect_archive_kind_stream(tail)
+                    if tail_kind is not None:
+                        max_sub_height = max(
+                            max_sub_height,
+                            1
+                            + extract_archive_stream(
+                                tail,
+                                tail.total_size,
+                                artifacts,
+                                depth + 1,
+                                kind=tail_kind,
+                                original_name=output_name,
+                            ),
+                        )
+                return max_sub_height
+
             combined_kind = detect_archive_kind_stream(combined)
             if combined_kind is not None:
                 return 1 + extract_archive_stream(
@@ -966,7 +1238,8 @@ def extract_compressed_stream(
             if nested_kind is not None:
                 frag_height = max(
                     frag_height,
-                    1 + extract_archive(
+                    1
+                    + extract_archive(
                         frag_path,
                         artifacts,
                         depth + 1,
