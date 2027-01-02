@@ -1567,6 +1567,41 @@ class ArchiveAndStreamCarvingTests(unittest.TestCase):
                     for expected in (b"first", b"second", *parts):
                         self.assertEqual(files.count(expected), 1)
 
+    def test_recovery_is_independent_of_compression_boundaries(self):
+        prefix = make_png()
+        first = make_zip([("one.txt", b"first")])
+        tar = make_tar([("two.txt", b"second")])
+        second = make_zip([("two.txt", b"second")])
+        appended = io.BytesIO(prefix)
+        with zipfile.ZipFile(appended, "a") as archive:
+            archive.writestr("one.txt", b"first")
+        cases = [
+            (prefix + first, tar),
+            (b"notes: BZh9 is a compression marker" + first, tar),
+            (prefix + first, second),
+            (appended.getvalue(), tar),
+            (first + bytes(512), tar),
+            (b"x" * 65535 + first, tar),
+            (first + b"x" * 65278, tar),
+        ]
+        for kind, compress in (("gzip", gzip.compress), ("bzip2", bz2.compress), ("xz", lzma.compress)):
+            for index, (left, right) in enumerate(cases):
+                layouts = [
+                    [left + right],
+                    [left, right],
+                    [left[:-40], left[-40:] + right],
+                    [left[:-40], left[-40:] + right[:45], right[45:]],
+                ]
+                for layout, parts in enumerate(layouts):
+                    with self.subTest(kind=kind, case=index, layout=layout):
+                        self.results = self.root / f"{kind}-{index}-{layout}"
+                        commands = MockCommands(extra_signatures=[(len(prefix), f"{kind} compressed data")])
+                        result = self.run_mocked(prefix + b"".join(map(compress, parts)), commands)
+                        self.assertEqual(result.status, "found", result.summary)
+                        files = self.recovered_bytes(result)
+                        self.assertEqual(files.count(b"first"), 1)
+                        self.assertEqual(files.count(b"second"), 1)
+
     def test_fragment_candidate_budget_includes_empty_zips(self):
         prefix = make_png()
         empty = make_zip([])

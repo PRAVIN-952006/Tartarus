@@ -761,11 +761,6 @@ class _ConcatStream(io.IOBase):
             self._current_index = index
         return self._current_file
 
-    def member_end(self, pos: int) -> int:
-        """Return the next compressor boundary after a non-archive region."""
-        index = self._member_index_for_pos(pos)
-        return self._starts[index] + self._sizes[index]
-
     def _member_index_for_pos(self, pos: int) -> int:
         lo, hi = 0, len(self._starts)
         while lo + 1 < hi:
@@ -921,7 +916,7 @@ def _find_zip_end_at(raw_stream, total_size: int, start: int, budget: Budget) ->
                 or disk_entries != entries
                 or cd_offset == 0xFFFFFFFF
                 or finish > total_size
-                or base != start
+                or not 0 <= base <= start
                 or entries == 0
                 or central < start
                 or central + 46 > eocd_pos
@@ -955,7 +950,7 @@ def _find_zip_end_at(raw_stream, total_size: int, start: int, budget: Budget) ->
                     entry_disk
                     or next_cd_pos > cd_size
                     or local in seen_offsets
-                    or local < base
+                    or local < start
                     or local + 30 > central
                 ):
                     valid = False
@@ -977,7 +972,8 @@ def _find_zip_end_at(raw_stream, total_size: int, start: int, budget: Budget) ->
                     break
                 seen_offsets.add(local)
                 cd_pos = next_cd_pos
-            if valid and cd_pos == cd_size:
+            # Append-mode ZIPs can include the prefix in their offsets.
+            if valid and cd_pos == cd_size and start in seen_offsets:
                 return finish
         carry = window[-3:] if len(window) >= 3 else window
     return None
@@ -1117,6 +1113,42 @@ def extract_compressed_stream(
     return height, pos - start_pos
 
 
+# In arbitrary text, BZh plus a digit alone is too weak a signature.
+# Require the first block marker or the end marker of an empty stream.
+_EMBEDDED_BZIP2 = re.compile(rb"BZh[1-9](?:1AY&SY|\x17\x72\x45\x38\x50\x90)")
+
+
+def _next_archive_start(stream: _ConcatStream, pos: int, budget: Budget) -> int:
+    """Search the logical bytes, independent of the compressor's split points."""
+    while pos < stream.total_size:
+        budget.check_deadline()
+        stream.seek(pos)
+        # Include enough lookahead for a full TAR header at the last byte.
+        data = stream.read(_CHUNK + 511)
+        stop = min(len(data), _CHUNK)
+        best = stop
+        for marker in (_ZIP_START, _ZIP_END, _GZIP_MAGIC, _XZ_MAGIC):
+            offset = data.find(marker)
+            if 0 <= offset < best:
+                best = offset
+        bzip = _EMBEDDED_BZIP2.search(data)
+        if bzip is not None:
+            best = min(best, bzip.start())
+        # TAR magic lies 257 bytes into its header. Prefer the enclosing
+        # header over any signatures in its filename or payload.
+        magic = data.find(b"ustar", 257)
+        while magic >= 0 and magic - 257 < best:
+            if is_valid_tar_header(data, magic - 257):
+                return pos + magic - 257
+            magic = data.find(b"ustar", magic + 1)
+        if best < stop:
+            return pos + best
+        if not stop:
+            break
+        pos += stop
+    return stream.total_size
+
+
 def _scan_members(
     combined: _ConcatStream,
     artifacts: Artifacts,
@@ -1126,7 +1158,6 @@ def _scan_members(
     """Expand consecutive archives in logical byte order without restaging."""
     cursor = 0
     max_sub_height = 1
-    opaque_start = 0
     while cursor < combined.total_size:
         artifacts.budget.check_deadline()
         combined.seek(cursor)
@@ -1140,9 +1171,7 @@ def _scan_members(
             cursor += 1024
             while combined.read(512) == bytes(512):
                 cursor += 512
-        elif head.startswith(_ZIP_END) and (
-            opaque_start == cursor or head[4:20] == bytes(16)
-        ):
+        elif head.startswith(_ZIP_END):
             artifacts.budget.count_fragment_candidate()
             size = _empty_zip_size(head, combined.total_size - cursor)
             if size is None:
@@ -1197,18 +1226,7 @@ def _scan_members(
                     sub_kind = candidate_kind
                     break
             if sub_kind is None:
-                # A prefixed ZIP can span several otherwise unrecognized
-                # members. Keep its prefix until we find the end record.
-                end = combined.member_end(cursor)
-                part = _SubStream(combined, opaque_start, end - opaque_start, artifacts.budget)
-                if detect_archive_kind_stream(part) == "zip":
-                    artifacts.budget.count_fragment_candidate()
-                    height = extract_archive_stream(
-                        part, part.total_size, artifacts, depth + 1, kind="zip"
-                    )
-                    max_sub_height = max(max_sub_height, 1 + height)
-                    opaque_start = end
-                cursor = end
+                cursor = _next_archive_start(combined, cursor + 1, artifacts.budget)
                 continue
             artifacts.budget.count_fragment_candidate()
             sub = _SubStream(
@@ -1226,7 +1244,6 @@ def _scan_members(
                 break
             max_sub_height = max(max_sub_height, 1 + sub_height)
             cursor += consumed
-        opaque_start = cursor
 
     # A recognized header without an exact boundary still needs the
     # standard decoder's validation (including truncation and CRC checks).
