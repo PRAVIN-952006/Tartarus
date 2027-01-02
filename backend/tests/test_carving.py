@@ -1602,6 +1602,66 @@ class ArchiveAndStreamCarvingTests(unittest.TestCase):
                         self.assertEqual(files.count(b"first"), 1)
                         self.assertEqual(files.count(b"second"), 1)
 
+    def test_incidental_markers_do_not_hide_valid_archives(self):
+        prefix = make_png()
+        first = make_zip([("one.txt", b"first")])
+        last = make_tar([("two.txt", b"second")])
+        markers = [
+            b"BZh9 is the bzip2 signature",
+            b"PK\x03\x04 is a local header",
+            b"PK\x05\x06 is an end record",
+            b"\x1f\x8b\x08 is gzip",
+            b"\xfd7zXZ\x00 is xz",
+        ]
+        for kind, compress in (("gzip", gzip.compress), ("bzip2", bz2.compress), ("xz", lzma.compress)):
+            for index, marker in enumerate(markers):
+                for layout, parts in enumerate((
+                    [marker, first, last],
+                    [first, marker, last],
+                    [b"notes: " + marker[:2], marker[2:] + first + last],
+                )):
+                    with self.subTest(kind=kind, marker=index, layout=layout):
+                        self.results = self.root / f"{kind}-{index}-{layout}"
+                        commands = MockCommands(extra_signatures=[(len(prefix), f"{kind} compressed data")])
+                        result = self.run_mocked(prefix + b"".join(map(compress, parts)), commands)
+                        self.assertEqual(result.status, "found", result.summary)
+                        files = self.recovered_bytes(result)
+                        self.assertEqual(files.count(b"first"), 1)
+                        self.assertEqual(files.count(b"second"), 1)
+
+    def test_embedded_gzip_probe_preserves_valid_streams_and_crc_errors(self):
+        prefix = make_png()
+        valid = gzip.compress(b"recovered")
+        damaged = valid[:-8] + bytes([valid[-8] ^ 1]) + valid[-7:]
+        noise = b"notes: \x1f\x8b\x08" + bytes(7) + b"\x07invalid deflate"
+        for name, stream in (("valid", valid), ("corrupt", damaged)):
+            with self.subTest(name=name):
+                self.results = self.root / name
+                commands = MockCommands(extra_signatures=[(len(prefix), "gzip compressed data")])
+                result = self.run_mocked(prefix + gzip.compress(noise + stream), commands)
+                if name == "valid":
+                    self.assertEqual(result.status, "found", result.summary)
+                    self.assertIn(b"recovered", self.recovered_bytes(result))
+                else:
+                    self.assertEqual(result.status, "error")
+                    self.assert_no_artifacts()
+
+    def test_damaged_nested_streams_still_roll_back(self):
+        prefix = make_png()
+        first = make_zip([("one", b"one")])
+        damaged = [
+            gzip.compress(b"data")[:-5],
+            bz2.compress(b"data")[:-5],
+            lzma.compress(b"data")[:-5],
+            make_zip([("two", b"two")])[:-10],
+        ]
+        for data in damaged:
+            with self.subTest(header=data[:6]):
+                commands = MockCommands(extra_signatures=[(len(prefix), "gzip compressed data")])
+                result = self.run_mocked(prefix + gzip.compress(first + data), commands)
+                self.assertEqual(result.status, "error")
+                self.assert_no_artifacts()
+
     def test_fragment_candidate_budget_includes_empty_zips(self):
         prefix = make_png()
         empty = make_zip([])

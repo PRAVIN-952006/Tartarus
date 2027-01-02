@@ -243,15 +243,26 @@ def validate_stream_magic(data: bytes, offset: int, kind: str) -> bool:
     if offset < 0 or offset >= len(data):
         return False
     if kind == "gzip":
-        return offset + 10 <= len(data) and data[offset:offset + 3] == _GZIP_MAGIC
+        return (
+            offset + 10 <= len(data)
+            and data.startswith(_GZIP_MAGIC, offset)
+            and not data[offset + 3] & 0xE0  # reserved flag bits
+        )
     if kind == "bz2":
         return (
-            offset + 4 <= len(data)
+            offset + 10 <= len(data)
             and data[offset:offset + 3] == _BZ2_MAGIC
             and data[offset + 3] in _BZ2_LEVELS
+            # First block or end-of-stream marker for an empty stream.
+            and data[offset + 4:offset + 10] in (b"1AY&SY", b"\x17\x72\x45\x38\x50\x90")
         )
     if kind == "xz":
-        return offset + 12 <= len(data) and data[offset:offset + 6] == _XZ_MAGIC
+        return (
+            offset + 12 <= len(data)
+            and data.startswith(_XZ_MAGIC, offset)
+            and data[offset + 6] == 0
+            and data[offset + 7] < 16
+        )
     if kind == "tar":
         return is_valid_tar_header(data, offset)
     return False
@@ -1113,13 +1124,43 @@ def extract_compressed_stream(
     return height, pos - start_pos
 
 
-# In arbitrary text, BZh plus a digit alone is too weak a signature.
-# Require the first block marker or the end marker of an empty stream.
-_EMBEDDED_BZIP2 = re.compile(rb"BZh[1-9](?:1AY&SY|\x17\x72\x45\x38\x50\x90)")
+def _zip_candidate(data: bytes, offset: int) -> bool:
+    """Distinguish record fields from a literal PK marker in plain data."""
+    if data.startswith(_ZIP_START, offset):
+        # A local record has a little-endian version and a nonempty filename.
+        return (
+            offset + 30 <= len(data)
+            and 0 < struct.unpack_from("<H", data, offset + 4)[0] <= 63
+            and struct.unpack_from("<H", data, offset + 26)[0] > 0
+        )
+    if data.startswith(_ZIP_END, offset):
+        # Retain truncated or inconsistent empty records for strict validation.
+        return data[offset + 4:offset + 8] == bytes(4) or data[offset + 8:offset + 20] == bytes(12)
+    return False
+
+
+def _plausible_embedded_gzip(data: bytes, offset: int) -> bool:
+    """Reject noise in a gap without decoding a whole stream or its trailer."""
+    try:
+        if not data[offset + 3] & 0x1E:
+            # No optional fields. Probe raw DEFLATE so checksum failures
+            # remain the responsibility of the real gzip decoder.
+            probe = zlib.decompressobj(-zlib.MAX_WBITS)
+            probe.decompress(data[offset + 10:offset + 512], 64)
+            return True
+        probe = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        for i in range(offset, min(offset + 512, len(data))):
+            if probe.decompress(data[i:i + 1], 1) or probe.eof:
+                return True
+    except zlib.error:
+        return False
+    # Long optional headers are inconclusive. Let the bounded decoder decide.
+    return True
 
 
 def _next_archive_start(stream: _ConcatStream, pos: int, budget: Budget) -> int:
     """Search the logical bytes, independent of the compressor's split points."""
+    probes = 0
     while pos < stream.total_size:
         budget.check_deadline()
         stream.seek(pos)
@@ -1127,13 +1168,26 @@ def _next_archive_start(stream: _ConcatStream, pos: int, budget: Budget) -> int:
         data = stream.read(_CHUNK + 511)
         stop = min(len(data), _CHUNK)
         best = stop
-        for marker in (_ZIP_START, _ZIP_END, _GZIP_MAGIC, _XZ_MAGIC):
+        for marker, kind in (
+            (_ZIP_START, "zip"), (_ZIP_END, "zip"), (_GZIP_MAGIC, "gzip"),
+            (_XZ_MAGIC, "xz"), (_BZ2_MAGIC, "bz2"),
+        ):
             offset = data.find(marker)
-            if 0 <= offset < best:
-                best = offset
-        bzip = _EMBEDDED_BZIP2.search(data)
-        if bzip is not None:
-            best = min(best, bzip.start())
+            while 0 <= offset < best:
+                valid = (
+                    _zip_candidate(data, offset) if kind == "zip"
+                    else validate_stream_magic(data, offset, kind)
+                )
+                if valid and kind == "gzip":
+                    budget.check_deadline()
+                    probes += 1
+                    if probes > _MAX_CANDIDATES:
+                        raise UnsafeCarving("Too many possible gzip headers")
+                    valid = _plausible_embedded_gzip(data, offset)
+                if valid:
+                    best = offset
+                    break
+                offset = data.find(marker, offset + 1)
         # TAR magic lies 257 bytes into its header. Prefer the enclosing
         # header over any signatures in its filename or payload.
         magic = data.find(b"ustar", 257)
@@ -1171,19 +1225,19 @@ def _scan_members(
             cursor += 1024
             while combined.read(512) == bytes(512):
                 cursor += 512
-        elif head.startswith(_ZIP_END):
+        elif head.startswith(_ZIP_END) and _zip_candidate(head, 0):
             artifacts.budget.count_fragment_candidate()
             size = _empty_zip_size(head, combined.total_size - cursor)
             if size is None:
                 raise UnsafeCarving("Invalid empty ZIP end record")
             cursor += size
-        elif head.startswith(_ZIP_START):
+        elif head.startswith(_ZIP_START) and _zip_candidate(head, 0):
             artifacts.budget.count_fragment_candidate()
             end = _find_zip_end_at(
                 combined, combined.total_size, cursor, artifacts.budget
             )
             if end is None or end <= cursor:
-                break
+                raise UnsafeCarving("Incomplete or inconsistent ZIP archive")
             sub = _SubStream(combined, cursor, end - cursor, artifacts.budget)
             max_sub_height = max(
                 max_sub_height,
